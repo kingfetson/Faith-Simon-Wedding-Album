@@ -9,6 +9,12 @@
 html {
   scroll-behavior: smooth;
   font-family: var(--font-sans);
+  color-scheme: light;
+}
+
+html.dark {
+  color-scheme: dark;
+  letter-spacing: 0.01em;
 }
 
 @media (prefers-reduced-motion: reduce) {
@@ -23,8 +29,10 @@ html {
 }
 
 @media print {
+  html,
   body {
     background: #ffffff !important;
     color: #18181b !important;
+    color-scheme: light !important;
   }
 }

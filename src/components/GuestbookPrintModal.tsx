@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { BookOpen, Download, Heart, MessageSquare, Printer, X } from 'lucide-react';
+import { BookOpen, Download, Feather, Film, Heart, MessageSquare, Printer, X } from 'lucide-react';
 import {
   downloadPhotosAsZip,
   fetchCommentsForPhoto,
@@ -8,6 +8,7 @@ import {
   CHAPTER_LABEL_MAP,
   type AlbumRecord,
   type CommentRecord,
+  type GuestbookWishRecord,
   type PhotoRecord,
 } from '../types/album';
 import { ResilientImage } from './ResilientImage';
@@ -16,6 +17,7 @@ interface GuestbookPrintModalProps {
   open: boolean;
   album: AlbumRecord;
   photos: PhotoRecord[];
+  wishes?: GuestbookWishRecord[];
   isSignedIn: boolean;
   onClose: () => void;
 }
@@ -24,6 +26,7 @@ export function GuestbookPrintModal({
   open,
   album,
   photos,
+  wishes = [],
   isSignedIn,
   onClose,
 }: GuestbookPrintModalProps) {
@@ -108,7 +111,7 @@ export function GuestbookPrintModal({
               Keepsake Guestbook &amp; Archive
             </h2>
             <p className="text-xs text-[#52525B] dark:text-[#A1A1AA] mt-0.5">
-              Print as PDF or download all photographs in a single ZIP archive
+              Print as PDF or download all photographs and videos in a single ZIP archive
             </p>
           </div>
 
@@ -143,18 +146,43 @@ export function GuestbookPrintModal({
           </div>
         </div>
 
-        <div className="flex-1 overflow-y-auto p-6 sm:p-10 space-y-10 bg-[#FAF9F6] dark:bg-[#0B0B0C] print:bg-white">
-          <div className="text-center pb-8 border-b border-[#E7E5E0] dark:border-[#27272A]">
-            <p className="text-xs text-[#52525B] dark:text-[#A1A1AA] mb-2">
+        <div className="flex-1 overflow-y-auto p-6 sm:p-10 space-y-10 bg-[#FAF9F6] dark:bg-[#0B0B0C] print:bg-white print:text-[#18181B]">
+          <div className="text-center pb-8 border-b border-[#E7E5E0] dark:border-[#27272A] print:border-[#E7E5E0]">
+            <p className="text-xs text-[#52525B] dark:text-[#A1A1AA] print:text-[#52525B] mb-2">
               {album.subtitle}
             </p>
-            <h3 className="font-serif text-4xl text-[#18181B] dark:text-[#F4F4F5]">
+            <h3 className="font-serif text-4xl text-[#18181B] dark:text-[#F4F4F5] print:text-[#18181B]">
               {album.title} · Wedding Guestbook
             </h3>
-            <p className="text-xs text-[#52525B] dark:text-[#A1A1AA] mt-2 tabular-nums">
-              {photos.length} Photographs Preserved
+            <p className="text-xs text-[#52525B] dark:text-[#A1A1AA] print:text-[#52525B] mt-2 tabular-nums">
+              {photos.length} Moments · {wishes.length} Guestbook Wishes Preserved
             </p>
           </div>
+
+          {wishes.length > 0 && (
+            <section className="space-y-4">
+              <h4 className="font-serif text-2xl text-[#18181B] dark:text-[#F4F4F5] print:text-[#18181B] flex items-center gap-2">
+                <Feather className="w-4 h-4 text-[#1B4332] dark:text-[#74C69D] print:text-[#1B4332]" aria-hidden="true" />
+                Written Wishes &amp; Toasts
+              </h4>
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                {wishes.map((wish) => (
+                  <article
+                    key={wish.id}
+                    className="bg-white dark:bg-[#141416] print:bg-white border border-[#E7E5E0] dark:border-[#27272A] print:border-[#E7E5E0] rounded-xl p-5 break-inside-avoid flex flex-col justify-between gap-3"
+                  >
+                    <p className="font-serif text-base text-[#18181B] dark:text-[#F4F4F5] print:text-[#18181B] leading-relaxed">
+                      “{wish.message}”
+                    </p>
+                    <p className="text-xs text-[#52525B] dark:text-[#A1A1AA] print:text-[#52525B] font-medium">
+                      — {wish.authorName}
+                      {wish.relationship ? ` · ${wish.relationship}` : ''}
+                    </p>
+                  </article>
+                ))}
+              </div>
+            </section>
+          )}
 
           {loading ? (
             <p className="text-sm text-[#52525B] dark:text-[#A1A1AA] text-center py-8">
@@ -167,18 +195,41 @@ export function GuestbookPrintModal({
                 return (
                   <article
                     key={photo.id}
-                    className="bg-white dark:bg-[#141416] border border-[#E7E5E0] dark:border-[#27272A] rounded-2xl p-6 grid grid-cols-1 md:grid-cols-12 gap-6 break-inside-avoid"
+                    className="bg-white dark:bg-[#141416] print:bg-white border border-[#E7E5E0] dark:border-[#27272A] print:border-[#E7E5E0] rounded-2xl p-6 grid grid-cols-1 md:grid-cols-12 gap-6 break-inside-avoid"
                   >
-                    <div className="md:col-span-5 rounded-xl overflow-hidden bg-[#F2EFE9] dark:bg-[#1C1C20]">
-                      <ResilientImage
-                        src={photo.imageUrl}
-                        alt={photo.caption || 'Wedding moment'}
-                        className="w-full h-full object-cover"
-                      />
+                    <div className="md:col-span-5 rounded-xl overflow-hidden bg-[#F2EFE9] dark:bg-[#1C1C20] print:bg-[#F2EFE9]">
+                      {photo.mediaType === 'video' ? (
+                        photo.thumbnailUrl ? (
+                          <div className="relative h-full min-h-[11rem]">
+                            <ResilientImage
+                              src={photo.thumbnailUrl}
+                              alt={photo.caption || 'Wedding video clip cover'}
+                              className="w-full h-full object-cover"
+                            />
+                            <span className="absolute bottom-2.5 left-2.5 px-2 py-0.5 rounded bg-black/75 text-white text-[11px] font-medium inline-flex items-center gap-1">
+                              <Film className="w-3 h-3" aria-hidden="true" />
+                              Video Clip
+                            </span>
+                          </div>
+                        ) : (
+                          <div className="h-44 md:h-full flex flex-col items-center justify-center p-6 text-center text-[#52525B] dark:text-[#A1A1AA] print:text-[#52525B]">
+                            <Film className="w-7 h-7 mb-2 text-[#1B4332] dark:text-[#74C69D]" aria-hidden="true" />
+                            <span className="font-serif text-base text-[#18181B] dark:text-[#F4F4F5] print:text-[#18181B]">
+                              Wedding Video Clip
+                            </span>
+                          </div>
+                        )
+                      ) : (
+                        <ResilientImage
+                          src={photo.imageUrl}
+                          alt={photo.caption || 'Wedding moment'}
+                          className="w-full h-full object-cover"
+                        />
+                      )}
                     </div>
                     <div className="md:col-span-7 flex flex-col justify-between space-y-4">
                       <div>
-                        <div className="flex items-center justify-between gap-2 text-xs text-[#52525B] dark:text-[#A1A1AA]">
+                        <div className="flex items-center justify-between gap-2 text-xs text-[#52525B] dark:text-[#A1A1AA] print:text-[#52525B]">
                           <span>
                             {CHAPTER_LABEL_MAP[photo.chapter]} · {photo.uploaderName}
                           </span>
@@ -193,16 +244,16 @@ export function GuestbookPrintModal({
                             </span>
                           </span>
                         </div>
-                        <p className="font-serif text-xl text-[#18181B] dark:text-[#F4F4F5] mt-2">
+                        <p className="font-serif text-xl text-[#18181B] dark:text-[#F4F4F5] print:text-[#18181B] mt-2">
                           {photo.caption || 'Shared Wedding Moment'}
                         </p>
                       </div>
 
                       {notes.length > 0 ? (
-                        <ul className="space-y-2 border-t border-[#E7E5E0] dark:border-[#27272A] pt-3">
+                        <ul className="space-y-2 border-t border-[#E7E5E0] dark:border-[#27272A] print:border-[#E7E5E0] pt-3">
                           {notes.map((n) => (
-                            <li key={n.id} className="text-xs text-[#27272A] dark:text-[#D4D4D8]">
-                              <span className="font-semibold text-[#18181B] dark:text-[#F4F4F5]">
+                            <li key={n.id} className="text-xs text-[#27272A] dark:text-[#D4D4D8] print:text-[#27272A]">
+                              <span className="font-semibold text-[#18181B] dark:text-[#F4F4F5] print:text-[#18181B]">
                                 {n.authorName}:
                               </span>{' '}
                               {n.body}
@@ -210,7 +261,7 @@ export function GuestbookPrintModal({
                           ))}
                         </ul>
                       ) : (
-                        <p className="text-xs text-[#71717A] dark:text-[#A1A1AA] border-t border-[#E7E5E0] dark:border-[#27272A] pt-3">
+                        <p className="text-xs text-[#71717A] dark:text-[#A1A1AA] print:text-[#71717A] border-t border-[#E7E5E0] dark:border-[#27272A] print:border-[#E7E5E0] pt-3">
                           {photo.commentCount > 0 && !isSignedIn
                             ? 'Sign in to include guestbook notes in print.'
                             : 'No guestbook notes on this photograph yet.'}

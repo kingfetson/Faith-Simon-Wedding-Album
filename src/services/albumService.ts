@@ -26,6 +26,15 @@ import {
   type RemovalRequestRecord,
   type WeddingChapter,
 } from '../types/album';
+import {
+  computeCropRect,
+  DEFAULT_PHOTO_CROP,
+  drawFilteredSourceToCanvas,
+  getOrientedDimensions,
+  getOrientedSource,
+  type PhotoCropState,
+  type PhotoFilterId,
+} from '../utils/photoFilters';
 
 function generateSafeId(prefix: string): string {
   const rand =
@@ -39,6 +48,22 @@ function clampString(value: string, max: number): string {
   return value.trim().slice(0, max);
 }
 
+export function sanitizeTaggedNames(names?: string[]): string[] {
+  if (!names || names.length === 0) return [];
+  const seen = new Set<string>();
+  const clean: string[] = [];
+  for (const raw of names) {
+    const trimmed = clampString(raw, FIELD_LIMITS.TAG_MAX);
+    if (!trimmed) continue;
+    const key = trimmed.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    clean.push(trimmed);
+    if (clean.length >= FIELD_LIMITS.MAX_TAGS) break;
+  }
+  return clean;
+}
+
 export async function sha256Hex(value: string): Promise<string> {
   const normalized = value.trim();
   if (!normalized) return '';
@@ -49,12 +74,16 @@ export async function sha256Hex(value: string): Promise<string> {
 }
 
 export async function compressWeddingImage(
-  file: File
+  file: File,
+  filterId: PhotoFilterId = 'original',
+  crop: PhotoCropState = DEFAULT_PHOTO_CROP
 ): Promise<{ dataUrl: string; width: number; height: number }> {
   const bitmap = await createImageBitmap(file);
+  const oriented = getOrientedDimensions(bitmap.width, bitmap.height, crop.rotation || 0);
+  const { sw, sh } = computeCropRect(oriented.width, oriented.height, crop);
   const maxDimension = 1800;
-  let targetWidth = bitmap.width;
-  let targetHeight = bitmap.height;
+  let targetWidth = Math.round(sw);
+  let targetHeight = Math.round(sh);
 
   if (targetWidth > maxDimension || targetHeight > maxDimension) {
     if (targetWidth >= targetHeight) {
@@ -75,7 +104,8 @@ export async function compressWeddingImage(
     throw new Error('Could not initialize image processor.');
   }
 
-  ctx.drawImage(bitmap, 0, 0, canvas.width, canvas.height);
+  const source = getOrientedSource(bitmap, crop.rotation || 0);
+  drawFilteredSourceToCanvas(source, canvas, ctx, filterId, crop);
   bitmap.close();
 
   const dataUrl = canvas.toDataURL('image/jpeg', 0.86);
@@ -84,6 +114,159 @@ export async function compressWeddingImage(
     width: canvas.width,
     height: canvas.height,
   };
+}
+
+async function renderCaptionAnalysisDataUrl(
+  file: File,
+  filterId: PhotoFilterId = 'original',
+  crop: PhotoCropState = DEFAULT_PHOTO_CROP
+): Promise<string> {
+  const bitmap = await createImageBitmap(file);
+  const oriented = getOrientedDimensions(bitmap.width, bitmap.height, crop.rotation || 0);
+  const { sw, sh } = computeCropRect(oriented.width, oriented.height, crop);
+  const maxDimension = 1024;
+  let targetWidth = Math.round(sw);
+  let targetHeight = Math.round(sh);
+
+  if (targetWidth > maxDimension || targetHeight > maxDimension) {
+    if (targetWidth >= targetHeight) {
+      targetHeight = Math.round((targetHeight * maxDimension) / targetWidth);
+      targetWidth = maxDimension;
+    } else {
+      targetWidth = Math.round((targetWidth * maxDimension) / targetHeight);
+      targetHeight = maxDimension;
+    }
+  }
+
+  const canvas = document.createElement('canvas');
+  canvas.width = Math.max(1, targetWidth);
+  canvas.height = Math.max(1, targetHeight);
+  const ctx = canvas.getContext('2d');
+  if (!ctx) {
+    bitmap.close();
+    throw new Error('Could not prepare photograph for caption analysis.');
+  }
+
+  const source = getOrientedSource(bitmap, crop.rotation || 0);
+  drawFilteredSourceToCanvas(source, canvas, ctx, filterId, crop);
+  bitmap.close();
+  return canvas.toDataURL('image/jpeg', 0.82);
+}
+
+export interface PhotoSuggestionResult {
+  caption: string;
+  chapter: WeddingChapter;
+  tags: string[];
+}
+
+export async function suggestPhotoCaption(params: {
+  user: User;
+  file: File;
+  filterId?: PhotoFilterId;
+  crop?: PhotoCropState;
+  chapter: WeddingChapter;
+  albumTitle?: string;
+  albumSubtitle?: string;
+}): Promise<PhotoSuggestionResult> {
+  const {
+    user,
+    file,
+    filterId = 'original',
+    crop = DEFAULT_PHOTO_CROP,
+    chapter,
+    albumTitle,
+    albumSubtitle,
+  } = params;
+  const dataUrl = await renderCaptionAnalysisDataUrl(file, filterId, crop);
+  const idToken = await user.getIdToken();
+
+  const response = await fetch('/api/caption', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${idToken}`,
+    },
+    body: JSON.stringify({
+      dataUrl,
+      chapter,
+      albumTitle,
+      albumSubtitle,
+    }),
+  });
+
+  if (!response.ok) {
+    const errBody = (await response.json().catch(() => ({}))) as { error?: string };
+    throw new Error(errBody.error || 'Could not suggest details for this photograph.');
+  }
+
+  const result = (await response.json()) as {
+    caption?: string;
+    chapter?: string;
+    tags?: unknown;
+  };
+  if (!result.caption) {
+    throw new Error('No caption suggestion was returned.');
+  }
+
+  const validChapters: WeddingChapter[] = [
+    'ceremony',
+    'cocktail',
+    'dinner',
+    'dancing',
+    'portraits',
+  ];
+  const detectedChapter = validChapters.includes(result.chapter as WeddingChapter)
+    ? (result.chapter as WeddingChapter)
+    : chapter;
+  const tags = Array.isArray(result.tags)
+    ? sanitizeTaggedNames(result.tags.filter((t): t is string => typeof t === 'string')).slice(0, 3)
+    : [];
+
+  return {
+    caption: result.caption.slice(0, FIELD_LIMITS.CAPTION_MAX),
+    chapter: detectedChapter,
+    tags,
+  };
+}
+
+export async function extractVideoMetadata(
+  file: File
+): Promise<{ width: number; height: number; durationSeconds: number }> {
+  return new Promise((resolve) => {
+    const objectUrl = URL.createObjectURL(file);
+    const video = document.createElement('video');
+    video.preload = 'metadata';
+
+    const cleanup = () => {
+      URL.revokeObjectURL(objectUrl);
+      video.removeAttribute('src');
+      video.load();
+    };
+
+    const timeout = window.setTimeout(() => {
+      cleanup();
+      resolve({ width: 1280, height: 720, durationSeconds: 0 });
+    }, 4000);
+
+    video.onloadedmetadata = () => {
+      window.clearTimeout(timeout);
+      const width = video.videoWidth || 1280;
+      const height = video.videoHeight || 720;
+      const durationSeconds = Number.isFinite(video.duration)
+        ? Math.min(3600, Math.max(0, Math.round(video.duration)))
+        : 0;
+      cleanup();
+      resolve({ width, height, durationSeconds });
+    };
+
+    video.onerror = () => {
+      window.clearTimeout(timeout);
+      cleanup();
+      resolve({ width: 1280, height: 720, durationSeconds: 0 });
+    };
+
+    video.src = objectUrl;
+  });
 }
 
 export async function checkIsUserAdmin(user: User): Promise<boolean> {
@@ -99,14 +282,157 @@ export async function checkIsUserAdmin(user: User): Promise<boolean> {
   }
 }
 
+export async function claimPendingCohostInvite(user: User): Promise<boolean> {
+  const email = user.email?.trim().toLowerCase();
+  if (!email || !user.emailVerified) return false;
+
+  const existingAdmin = await checkIsUserAdmin(user).catch(() => false);
+  if (existingAdmin) return true;
+
+  const emailHash = await sha256Hex(email);
+  const inviteId = `inv_${emailHash.slice(0, 40)}`;
+  const invitePath = `cohostInvites/${inviteId}`;
+
+  try {
+    const inviteSnap = await getDoc(doc(db, 'cohostInvites', inviteId));
+    if (!inviteSnap.exists()) return false;
+    const data = inviteSnap.data();
+    if (data.status !== 'pending' || String(data.email || '').toLowerCase() !== email) {
+      return false;
+    }
+
+    const batch = writeBatch(db);
+    batch.set(doc(db, 'admins', user.uid), {
+      uid: user.uid,
+      email,
+      roleLabel: clampString(String(data.roleLabel || 'Co-Host'), FIELD_LIMITS.ROLE_LABEL_MAX) || 'Co-Host',
+      inviteId,
+      grantedBy: String(data.invitedByUid || user.uid),
+      createdAt: serverTimestamp(),
+    });
+    batch.update(doc(db, 'cohostInvites', inviteId), {
+      status: 'accepted',
+      acceptedUid: user.uid,
+      updatedAt: serverTimestamp(),
+    });
+    await batch.commit();
+    return true;
+  } catch (error) {
+    // Non-fatal if user has no invite or rules reject stale invite
+    if (error instanceof Error && error.message.includes('Missing or insufficient permissions')) {
+      return false;
+    }
+    handleFirestoreError(error, OperationType.WRITE, invitePath);
+  }
+}
+
+export async function createCohostInvite(params: {
+  adminUser: User;
+  email: string;
+  roleLabel: string;
+}): Promise<string> {
+  const { adminUser, email, roleLabel } = params;
+  const normalizedEmail = email.trim().toLowerCase();
+  if (!normalizedEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(normalizedEmail)) {
+    throw new Error('Please enter a valid email address.');
+  }
+
+  const emailHash = await sha256Hex(normalizedEmail);
+  const inviteId = `inv_${emailHash.slice(0, 40)}`;
+  const path = `cohostInvites/${inviteId}`;
+
+  try {
+    await setDoc(doc(db, 'cohostInvites', inviteId), {
+      email: normalizedEmail.slice(0, 254),
+      roleLabel: clampString(roleLabel || 'Co-Host', FIELD_LIMITS.ROLE_LABEL_MAX) || 'Co-Host',
+      invitedByUid: adminUser.uid,
+      invitedByName:
+        clampString(adminUser.displayName || adminUser.email || 'Host', FIELD_LIMITS.NAME_MAX) ||
+        'Host',
+      status: 'pending',
+      acceptedUid: '',
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+    return inviteId;
+  } catch (error) {
+    handleFirestoreError(error, OperationType.CREATE, path);
+  }
+}
+
+export async function cancelCohostInvite(inviteId: string): Promise<void> {
+  const path = `cohostInvites/${inviteId}`;
+  try {
+    await deleteDoc(doc(db, 'cohostInvites', inviteId));
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, path);
+  }
+}
+
+export async function grantAdminByUid(params: {
+  adminUser: User;
+  targetUid: string;
+  targetEmail: string;
+  roleLabel: string;
+}): Promise<void> {
+  const { adminUser, targetUid, targetEmail, roleLabel } = params;
+  const cleanUid = targetUid.trim();
+  const cleanEmail = targetEmail.trim().toLowerCase();
+  if (!/^[a-zA-Z0-9_-]{1,128}$/.test(cleanUid)) {
+    throw new Error('Please enter a valid Firebase user ID.');
+  }
+  if (!cleanEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
+    throw new Error('Please enter a valid email address.');
+  }
+  const path = `admins/${cleanUid}`;
+  try {
+    await setDoc(doc(db, 'admins', cleanUid), {
+      uid: cleanUid,
+      email: cleanEmail.slice(0, 254),
+      roleLabel: clampString(roleLabel || 'Co-Host', FIELD_LIMITS.ROLE_LABEL_MAX) || 'Co-Host',
+      grantedBy: adminUser.uid,
+      createdAt: serverTimestamp(),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.CREATE, path);
+  }
+}
+
+export async function revokeAdminRole(params: {
+  adminUser: User;
+  targetUid: string;
+}): Promise<void> {
+  const { adminUser, targetUid } = params;
+  if (targetUid === adminUser.uid) {
+    throw new Error('You cannot revoke your own active host role.');
+  }
+  const path = `admins/${targetUid}`;
+  try {
+    await deleteDoc(doc(db, 'admins', targetUid));
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, path);
+  }
+}
+
 export async function uploadPhotoToAlbum(params: {
   user: User;
   file: File;
   caption: string;
   chapter: WeddingChapter;
+  filterId?: PhotoFilterId;
+  crop?: PhotoCropState;
+  taggedNames?: string[];
 }): Promise<string> {
-  const { user, file, caption, chapter } = params;
-  const { dataUrl, width, height } = await compressWeddingImage(file);
+  const {
+    user,
+    file,
+    caption,
+    chapter,
+    filterId = 'original',
+    crop = DEFAULT_PHOTO_CROP,
+    taggedNames,
+  } = params;
+  const { dataUrl, width, height } = await compressWeddingImage(file, filterId, crop);
   const idToken = await user.getIdToken();
 
   const uploadResponse = await fetch('/api/uploads', {
@@ -126,6 +452,7 @@ export async function uploadPhotoToAlbum(params: {
   const { url } = (await uploadResponse.json()) as { url: string };
   const photoId = generateSafeId('photo');
   const path = `photos/${photoId}`;
+  const cleanTags = sanitizeTaggedNames(taggedNames);
 
   try {
     await setDoc(doc(db, 'photos', photoId), {
@@ -139,6 +466,8 @@ export async function uploadPhotoToAlbum(params: {
       width,
       height,
       isFeatured: false,
+      mediaType: 'photo',
+      taggedNames: cleanTags,
       status: 'active',
       commentCount: 0,
       favoritesCount: 0,
@@ -150,6 +479,148 @@ export async function uploadPhotoToAlbum(params: {
     return photoId;
   } catch (error) {
     handleFirestoreError(error, OperationType.CREATE, path);
+  }
+}
+
+export async function uploadVideoToAlbum(params: {
+  user: User;
+  file: File;
+  caption: string;
+  chapter: WeddingChapter;
+  thumbnailDataUrl?: string;
+  taggedNames?: string[];
+}): Promise<string> {
+  const { user, file, caption, chapter, thumbnailDataUrl, taggedNames } = params;
+  if (file.size > 50 * 1024 * 1024) {
+    throw new Error('Video file must be 50 MB or smaller.');
+  }
+  const { width, height, durationSeconds } = await extractVideoMetadata(file);
+  const idToken = await user.getIdToken();
+
+  const uploadResponse = await fetch('/api/uploads/video', {
+    method: 'POST',
+    headers: {
+      'Content-Type': file.type || 'video/mp4',
+      Authorization: `Bearer ${idToken}`,
+    },
+    body: file,
+  });
+
+  if (!uploadResponse.ok) {
+    const errBody = (await uploadResponse.json().catch(() => ({}))) as { error?: string };
+    throw new Error(errBody.error || 'Failed to upload video.');
+  }
+
+  const { url } = (await uploadResponse.json()) as { url: string };
+
+  let thumbnailUrl = '';
+  if (thumbnailDataUrl && thumbnailDataUrl.startsWith('data:image/')) {
+    try {
+      const thumbRes = await fetch('/api/uploads', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${idToken}`,
+        },
+        body: JSON.stringify({ dataUrl: thumbnailDataUrl }),
+      });
+      if (thumbRes.ok) {
+        const thumbBody = (await thumbRes.json()) as { url?: string };
+        if (typeof thumbBody.url === 'string') {
+          thumbnailUrl = clampString(thumbBody.url, 512);
+        }
+      }
+    } catch {
+      // Non-fatal: continue saving video even if cover frame upload fails
+    }
+  }
+
+  const videoId = generateSafeId('video');
+  const path = `photos/${videoId}`;
+  const cleanTags = sanitizeTaggedNames(taggedNames);
+
+  try {
+    await setDoc(doc(db, 'photos', videoId), {
+      albumId: ALBUM_ID,
+      imageUrl: clampString(url, 512),
+      caption: clampString(caption, FIELD_LIMITS.CAPTION_MAX),
+      chapter,
+      uploaderUid: user.uid,
+      uploaderName: clampString(user.displayName || 'Wedding Guest', FIELD_LIMITS.NAME_MAX) || 'Wedding Guest',
+      uploaderAvatar: clampString(user.photoURL || '', 512),
+      width,
+      height,
+      isFeatured: false,
+      mediaType: 'video',
+      durationSeconds,
+      ...(thumbnailUrl ? { thumbnailUrl } : {}),
+      taggedNames: cleanTags,
+      status: 'active',
+      commentCount: 0,
+      favoritesCount: 0,
+      lastCommentId: '',
+      activeRemovalRequestId: '',
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+    return videoId;
+  } catch (error) {
+    handleFirestoreError(error, OperationType.CREATE, path);
+  }
+}
+
+export async function updatePhotoTags(params: {
+  photoId: string;
+  taggedNames: string[];
+}): Promise<void> {
+  const { photoId, taggedNames } = params;
+  const cleanTags = sanitizeTaggedNames(taggedNames);
+  const path = `photos/${photoId}`;
+  try {
+    await updateDoc(doc(db, 'photos', photoId), {
+      taggedNames: cleanTags,
+      updatedAt: serverTimestamp(),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, path);
+  }
+}
+
+export async function submitGuestbookWish(params: {
+  user: User;
+  relationship: string;
+  message: string;
+}): Promise<string> {
+  const { user, relationship, message } = params;
+  const cleanMessage = clampString(message, FIELD_LIMITS.WISH_MAX);
+  if (cleanMessage.length < FIELD_LIMITS.WISH_MIN) {
+    throw new Error('Please write a wish of at least 3 characters.');
+  }
+  const wishId = generateSafeId('wish');
+  const path = `wishes/${wishId}`;
+  try {
+    await setDoc(doc(db, 'wishes', wishId), {
+      albumId: ALBUM_ID,
+      authorUid: user.uid,
+      authorName:
+        clampString(user.displayName || 'Wedding Guest', FIELD_LIMITS.NAME_MAX) || 'Wedding Guest',
+      authorAvatar: clampString(user.photoURL || '', 512),
+      relationship: clampString(relationship, FIELD_LIMITS.RELATIONSHIP_MAX),
+      message: cleanMessage,
+      createdAt: serverTimestamp(),
+    });
+    return wishId;
+  } catch (error) {
+    handleFirestoreError(error, OperationType.CREATE, path);
+  }
+}
+
+export async function adminDeleteWish(wishId: string): Promise<void> {
+  const path = `wishes/${wishId}`;
+  try {
+    await deleteDoc(doc(db, 'wishes', wishId));
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, path);
   }
 }
 
@@ -322,7 +793,7 @@ export async function downloadSinglePhoto(photo: PhotoRecord): Promise<void> {
     : photo.imageUrl;
   const response = await fetch(url);
   if (!response.ok) {
-    throw new Error('Could not download photograph.');
+    throw new Error('Could not download media file.');
   }
   const blob = await response.blob();
   const objectUrl = URL.createObjectURL(blob);
@@ -333,7 +804,12 @@ export async function downloadSinglePhoto(photo: PhotoRecord): Promise<void> {
     .replace(/[^a-z0-9]+/g, '-')
     .replace(/^-|-$/g, '')
     .slice(0, 40);
-  link.download = `${safeSlug || 'wedding-moment'}.jpg`;
+  const urlExtMatch = /\.([a-z0-9]+)(?:\?|$)/i.exec(photo.imageUrl);
+  const ext =
+    photo.mediaType === 'video'
+      ? urlExtMatch?.[1] || 'mp4'
+      : 'jpg';
+  link.download = `${safeSlug || 'wedding-moment'}.${ext}`;
   document.body.appendChild(link);
   link.click();
   document.body.removeChild(link);
@@ -361,7 +837,9 @@ export async function downloadPhotosAsZip(params: {
           .replace(/^-|-$/g, '')
           .slice(0, 32);
         const indexLabel = String(i + 1).padStart(2, '0');
-        zip.file(`${indexLabel}-${slug || 'moment'}.jpg`, blob);
+        const urlExtMatch = /\.([a-z0-9]+)(?:\?|$)/i.exec(photo.imageUrl);
+        const ext = photo.mediaType === 'video' ? urlExtMatch?.[1] || 'mp4' : 'jpg';
+        zip.file(`${indexLabel}-${slug || 'moment'}.${ext}`, blob);
       }
     } catch {
       // Skip unreachable asset cleanly
@@ -497,6 +975,9 @@ export async function adminDeletePhotoDirect(params: {
     handleFirestoreError(error, OperationType.DELETE, path);
   }
   await cleanupServerUpload(adminUser, photo.imageUrl);
+  if (photo.thumbnailUrl) {
+    await cleanupServerUpload(adminUser, photo.thumbnailUrl);
+  }
 }
 
 export async function adminDeleteComment(params: {

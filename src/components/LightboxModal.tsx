@@ -19,9 +19,11 @@ import {
   Minimize2,
   Pause,
   Play,
+  Repeat,
   Send,
   Star,
   Trash2,
+  Users,
   Volume2,
   VolumeX,
   X,
@@ -36,6 +38,7 @@ import {
   postPhotoComment,
   submitRemovalRequest,
   togglePhotoFeatured,
+  updatePhotoTags,
 } from '../services/albumService';
 import {
   CHAPTER_LABEL_MAP,
@@ -102,13 +105,22 @@ export function LightboxModal({
   const [actionError, setActionError] = useState('');
   const [downloading, setDownloading] = useState(false);
   const [togglingFeatured, setTogglingFeatured] = useState(false);
+  const [tagInput, setTagInput] = useState('');
+  const [savingTags, setSavingTags] = useState(false);
 
   const [slideshowActive, setSlideshowActive] = useState(false);
   const [slideshowPaused, setSlideshowPaused] = useState(false);
   const [slideIntervalMs, setSlideIntervalMs] = useState<number>(5000);
+  const [secondsRemaining, setSecondsRemaining] = useState<number>(5);
   const [musicEnabled, setMusicEnabled] = useState(false);
+  const [videoLooping, setVideoLooping] = useState(true);
   const containerRef = useRef<HTMLDivElement | null>(null);
   const enteredBrowserFullscreenRef = useRef(false);
+  const onSelectPhotoRef = useRef(onSelectPhoto);
+  const photosRef = useRef(photos);
+
+  onSelectPhotoRef.current = onSelectPhoto;
+  photosRef.current = photos;
 
   const photoId = photo?.id;
   const isPreviewOnly = photo?.isPreviewOnly === true;
@@ -185,6 +197,7 @@ export function LightboxModal({
     setShowRequestForm(false);
     setRemovalReason('');
     setAdminNote('');
+    setTagInput('');
     setActionError('');
   }, [photoId]);
 
@@ -233,19 +246,30 @@ export function LightboxModal({
   }, [photo, photos, slideshowActive, exitSlideshow, handleCloseModal, onSelectPhoto]);
 
   useEffect(() => {
-    if (!photo || !slideshowActive || slideshowPaused || photos.length <= 1) {
+    if (!photoId || !slideshowActive || slideshowPaused || photos.length <= 1) {
       return;
     }
-    const currentIdx = photos.findIndex((p) => p.id === photo.id);
-    if (currentIdx === -1) return;
+
+    setSecondsRemaining(Math.max(1, Math.ceil(slideIntervalMs / 1000)));
+
+    const countdownInterval = window.setInterval(() => {
+      setSecondsRemaining((prev) => (prev > 1 ? prev - 1 : 1));
+    }, 1000);
 
     const timer = window.setTimeout(() => {
-      const nextIdx = (currentIdx + 1) % photos.length;
-      onSelectPhoto(photos[nextIdx]);
+      const currentPhotos = photosRef.current;
+      if (currentPhotos.length <= 1) return;
+      const currentIdx = currentPhotos.findIndex((p) => p.id === photoId);
+      if (currentIdx === -1) return;
+      const nextIdx = (currentIdx + 1) % currentPhotos.length;
+      onSelectPhotoRef.current(currentPhotos[nextIdx]);
     }, slideIntervalMs);
 
-    return () => window.clearTimeout(timer);
-  }, [photo, photos, slideshowActive, slideshowPaused, slideIntervalMs, onSelectPhoto]);
+    return () => {
+      window.clearInterval(countdownInterval);
+      window.clearTimeout(timer);
+    };
+  }, [photoId, photos.length, slideshowActive, slideshowPaused, slideIntervalMs]);
 
   useEffect(() => {
     if (!photoId || !user || isPreviewOnly) {
@@ -339,6 +363,51 @@ export function LightboxModal({
       setActionError(err instanceof Error ? err.message : 'Unable to update Couple’s Pick.');
     } finally {
       setTogglingFeatured(false);
+    }
+  };
+
+  const handleAddTag = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const clean = tagInput.trim().slice(0, FIELD_LIMITS.TAG_MAX);
+    if (!user || isPreviewOnly || !clean || savingTags) return;
+    const currentTags = photo.taggedNames || [];
+    if (currentTags.some((t) => t.toLowerCase() === clean.toLowerCase())) {
+      setTagInput('');
+      return;
+    }
+    if (currentTags.length >= FIELD_LIMITS.MAX_TAGS) {
+      setActionError(`Up to ${FIELD_LIMITS.MAX_TAGS} guests can be tagged per moment.`);
+      return;
+    }
+    setSavingTags(true);
+    setActionError('');
+    try {
+      await updatePhotoTags({
+        photoId: photo.id,
+        taggedNames: [...currentTags, clean],
+      });
+      setTagInput('');
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : 'Unable to add guest tag.');
+    } finally {
+      setSavingTags(false);
+    }
+  };
+
+  const handleRemoveTag = async (tagToRemove: string) => {
+    if (!user || isPreviewOnly || savingTags) return;
+    const currentTags = photo.taggedNames || [];
+    setSavingTags(true);
+    setActionError('');
+    try {
+      await updatePhotoTags({
+        photoId: photo.id,
+        taggedNames: currentTags.filter((t) => t !== tagToRemove),
+      });
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : 'Unable to remove guest tag.');
+    } finally {
+      setSavingTags(false);
     }
   };
 
@@ -449,13 +518,26 @@ export function LightboxModal({
             slideshowActive ? 'h-full w-full' : 'min-h-[38vh] lg:min-h-0'
           }`}
         >
-          <ResilientImage
-            key={photo.id}
-            src={photo.imageUrl}
-            alt={photo.caption || 'Wedding moment'}
-            fallbackTitle={photo.caption}
-            className="max-h-full max-w-full object-contain select-none transition-opacity duration-300"
-          />
+          {photo.mediaType === 'video' ? (
+            <video
+              key={photo.id}
+              src={photo.imageUrl}
+              poster={photo.thumbnailUrl || undefined}
+              controls
+              autoPlay
+              loop={videoLooping}
+              playsInline
+              className="max-h-full max-w-full object-contain"
+            />
+          ) : (
+            <ResilientImage
+              key={photo.id}
+              src={photo.imageUrl}
+              alt={photo.caption || 'Wedding moment'}
+              fallbackTitle={photo.caption}
+              className="max-h-full max-w-full object-contain select-none transition-opacity duration-300"
+            />
+          )}
 
           {/* Top Bar inside Media Stage */}
           {slideshowActive ? (
@@ -491,6 +573,23 @@ export function LightboxModal({
                     </button>
                   ))}
                 </div>
+
+                {photo.mediaType === 'video' && (
+                  <button
+                    type="button"
+                    onClick={() => setVideoLooping((prev) => !prev)}
+                    aria-pressed={videoLooping}
+                    aria-label={videoLooping ? 'Disable video looping' : 'Enable video looping'}
+                    className={`h-10 px-3 rounded-lg text-xs font-medium inline-flex items-center gap-1.5 transition-colors whitespace-nowrap ${
+                      videoLooping
+                        ? 'bg-[#2D6A4F] text-white'
+                        : 'bg-white/15 text-white hover:bg-white/25'
+                    }`}
+                  >
+                    <Repeat className="w-3.5 h-3.5" aria-hidden="true" />
+                    <span className="hidden md:inline">{videoLooping ? 'Loop On' : 'Loop Off'}</span>
+                  </button>
+                )}
 
                 <button
                   type="button"
@@ -542,11 +641,17 @@ export function LightboxModal({
                 <button
                   type="button"
                   onClick={() => setSlideshowPaused((prev) => !prev)}
-                  className="h-10 px-3.5 rounded-lg bg-white/15 text-white hover:bg-white/25 text-xs font-medium inline-flex items-center gap-1.5 transition-colors whitespace-nowrap"
+                  aria-pressed={slideshowPaused}
+                  aria-label={slideshowPaused ? 'Resume slideshow auto-play' : 'Pause slideshow auto-play'}
+                  className={`h-10 px-3.5 rounded-lg text-xs font-medium inline-flex items-center gap-1.5 transition-colors whitespace-nowrap ${
+                    slideshowPaused
+                      ? 'bg-white text-[#18181B] hover:bg-white/90'
+                      : 'bg-white/15 text-white hover:bg-white/25'
+                  }`}
                 >
                   {slideshowPaused ? (
                     <>
-                      <Play className="w-3.5 h-3.5" aria-hidden="true" />
+                      <Play className="w-3.5 h-3.5 fill-current" aria-hidden="true" />
                       Resume
                     </>
                   ) : (
@@ -579,19 +684,36 @@ export function LightboxModal({
           ) : (
             <div className="absolute top-4 inset-x-4 flex items-center justify-between gap-3 pointer-events-none">
               <div className="pointer-events-auto flex items-center gap-2">
-                <button
-                  type="button"
-                  onClick={enterSlideshow}
-                  className="h-10 px-3.5 rounded-lg bg-black/70 text-white text-xs font-medium inline-flex items-center gap-1.5 hover:bg-black transition-colors whitespace-nowrap"
-                >
-                  <Maximize2 className="w-3.5 h-3.5" aria-hidden="true" />
-                  Slideshow
-                </button>
+                {photo.mediaType === 'video' ? (
+                  <button
+                    type="button"
+                    onClick={() => setVideoLooping((prev) => !prev)}
+                    aria-pressed={videoLooping}
+                    aria-label={videoLooping ? 'Disable video looping' : 'Enable video looping'}
+                    className={`h-10 px-3.5 rounded-lg text-xs font-medium inline-flex items-center gap-1.5 transition-colors whitespace-nowrap ${
+                      videoLooping
+                        ? 'bg-[#1B4332] text-white hover:bg-[#143326]'
+                        : 'bg-black/70 text-white hover:bg-black'
+                    }`}
+                  >
+                    <Repeat className="w-3.5 h-3.5" aria-hidden="true" />
+                    {videoLooping ? 'Loop On' : 'Loop Off'}
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={enterSlideshow}
+                    className="h-10 px-3.5 rounded-lg bg-black/70 text-white text-xs font-medium inline-flex items-center gap-1.5 hover:bg-black transition-colors whitespace-nowrap"
+                  >
+                    <Maximize2 className="w-3.5 h-3.5" aria-hidden="true" />
+                    Slideshow
+                  </button>
+                )}
                 <button
                   type="button"
                   onClick={() => void handleDownload()}
                   disabled={downloading}
-                  aria-label="Download photograph"
+                  aria-label={photo.mediaType === 'video' ? 'Download video' : 'Download photograph'}
                   className="h-10 px-3 rounded-lg bg-black/70 text-white text-xs font-medium inline-flex items-center gap-1.5 hover:bg-black transition-colors whitespace-nowrap disabled:opacity-50"
                 >
                   <Download className="w-3.5 h-3.5" aria-hidden="true" />
@@ -639,10 +761,17 @@ export function LightboxModal({
                 <p className="font-serif text-xl sm:text-2xl md:text-3xl text-white leading-snug text-balance">
                   {photo.caption || 'Shared Wedding Moment'}
                 </p>
-                <p className="text-xs text-white/75">
-                  {slideshowPaused
-                    ? 'Paused · Press Space to resume'
-                    : `Auto-playing every ${activeIntervalLabel} · Press Space to pause`}
+                {photo.taggedNames && photo.taggedNames.length > 0 && (
+                  <p className="text-xs text-white/85">
+                    Featuring {photo.taggedNames.join(', ')}
+                  </p>
+                )}
+                <p className="text-xs text-white/75 tabular-nums">
+                  {photos.length <= 1
+                    ? 'Single moment in view'
+                    : slideshowPaused
+                      ? 'Slideshow paused · Press Space or click Resume'
+                      : `Auto-playing every ${activeIntervalLabel} · Next in ${secondsRemaining}s · Press Space to pause`}
                 </p>
               </div>
             </div>
@@ -686,14 +815,31 @@ export function LightboxModal({
                     </span>
                   </button>
 
-                  <button
-                    type="button"
-                    onClick={enterSlideshow}
-                    className="h-9 px-3 rounded-lg text-xs font-medium inline-flex items-center gap-1.5 bg-[#FAF9F6] dark:bg-[#1C1C20] border border-[#E7E5E0] dark:border-[#27272A] text-[#18181B] dark:text-[#F4F4F5] hover:border-[#1B4332] dark:hover:border-[#74C69D] transition-colors whitespace-nowrap shrink-0"
-                  >
-                    <Play className="w-3.5 h-3.5 text-[#1B4332] dark:text-[#74C69D]" aria-hidden="true" />
-                    Slideshow
-                  </button>
+                  {photo.mediaType === 'video' ? (
+                    <button
+                      type="button"
+                      onClick={() => setVideoLooping((prev) => !prev)}
+                      aria-pressed={videoLooping}
+                      aria-label={videoLooping ? 'Disable video looping' : 'Enable video looping'}
+                      className={`h-9 px-3 rounded-lg text-xs font-medium inline-flex items-center gap-1.5 border transition-colors whitespace-nowrap shrink-0 ${
+                        videoLooping
+                          ? 'bg-[#EEF5F0] dark:bg-[#1B4332]/30 border-[#B7D7C4] dark:border-[#2D6A4F] text-[#1B4332] dark:text-[#74C69D]'
+                          : 'bg-[#FAF9F6] dark:bg-[#1C1C20] border-[#E7E5E0] dark:border-[#27272A] text-[#18181B] dark:text-[#F4F4F5] hover:border-[#1B4332] dark:hover:border-[#74C69D]'
+                      }`}
+                    >
+                      <Repeat className="w-3.5 h-3.5" aria-hidden="true" />
+                      {videoLooping ? 'Loop On' : 'Loop Off'}
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={enterSlideshow}
+                      className="h-9 px-3 rounded-lg text-xs font-medium inline-flex items-center gap-1.5 bg-[#FAF9F6] dark:bg-[#1C1C20] border border-[#E7E5E0] dark:border-[#27272A] text-[#18181B] dark:text-[#F4F4F5] hover:border-[#1B4332] dark:hover:border-[#74C69D] transition-colors whitespace-nowrap shrink-0"
+                    >
+                      <Play className="w-3.5 h-3.5 text-[#1B4332] dark:text-[#74C69D]" aria-hidden="true" />
+                      Slideshow
+                    </button>
+                  )}
 
                   <button
                     type="button"
@@ -740,8 +886,65 @@ export function LightboxModal({
               </button>
             </div>
 
-            {/* Real-Time Comments Feed */}
-            <div className="flex-1 overflow-y-auto px-6 py-4 space-y-4">
+            {/* Real-Time Comments & Guest Tagging */}
+            <div className="flex-1 overflow-y-auto px-6 py-4 space-y-5">
+              {!isPreviewOnly && (
+                <div className="pb-4 border-b border-[#F2EFE9] dark:border-[#27272A] space-y-2.5">
+                  <h3 className="text-xs font-semibold text-[#18181B] dark:text-[#F4F4F5] flex items-center gap-2">
+                    <Users
+                      className="w-3.5 h-3.5 text-[#1B4332] dark:text-[#74C69D]"
+                      aria-hidden="true"
+                    />
+                    Who’s in This Moment?
+                  </h3>
+
+                  {photo.taggedNames && photo.taggedNames.length > 0 ? (
+                    <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-[#27272A] dark:text-[#D4D4D8]">
+                      {photo.taggedNames.map((name) => (
+                        <span key={name} className="inline-flex items-center gap-1">
+                          <span>{name}</span>
+                          {user && (
+                            <button
+                              type="button"
+                              onClick={() => void handleRemoveTag(name)}
+                              disabled={savingTags}
+                              aria-label={`Remove ${name} tag`}
+                              className="text-[#71717A] hover:text-[#991B1B] dark:hover:text-[#FCA5A5] transition-colors"
+                            >
+                              <X className="w-3 h-3" aria-hidden="true" />
+                            </button>
+                          )}
+                        </span>
+                      ))}
+                    </div>
+                  ) : (
+                    <p className="text-xs text-[#71717A] dark:text-[#A1A1AA]">
+                      No guests tagged yet.
+                    </p>
+                  )}
+
+                  {user && (photo.taggedNames?.length || 0) < FIELD_LIMITS.MAX_TAGS && (
+                    <form onSubmit={handleAddTag} className="flex items-center gap-2">
+                      <input
+                        type="text"
+                        value={tagInput}
+                        onChange={(e) => setTagInput(e.target.value.slice(0, FIELD_LIMITS.TAG_MAX))}
+                        placeholder="Tag a friend (e.g. Sophia)..."
+                        aria-label="Tag a guest in this moment"
+                        className="flex-1 min-w-0 h-8 rounded-lg border border-[#E7E5E0] dark:border-[#27272A] bg-[#FAF9F6] dark:bg-[#1C1C20] px-2.5 text-xs text-[#18181B] dark:text-[#F4F4F5] placeholder:text-[#71717A] focus:outline-none focus:border-[#1B4332] dark:focus:border-[#74C69D]"
+                      />
+                      <button
+                        type="submit"
+                        disabled={!tagInput.trim() || savingTags}
+                        className="h-8 px-3 rounded-lg bg-[#FAF9F6] dark:bg-[#1C1C20] border border-[#E7E5E0] dark:border-[#27272A] text-xs font-medium text-[#18181B] dark:text-[#F4F4F5] hover:border-[#1B4332] dark:hover:border-[#74C69D] disabled:opacity-50 transition-colors whitespace-nowrap shrink-0"
+                      >
+                        {savingTags ? 'Saving...' : 'Tag'}
+                      </button>
+                    </form>
+                  )}
+                </div>
+              )}
+
               <div className="flex items-center justify-between">
                 <h3 className="text-xs font-semibold text-[#18181B] dark:text-[#F4F4F5] flex items-center gap-2">
                   <MessageSquare
@@ -802,7 +1005,13 @@ export function LightboxModal({
                         <button
                           type="button"
                           onClick={() =>
-                            void adminDeleteComment({ photoId: photo.id, commentId: c.id })
+                            void adminDeleteComment({ photoId: photo.id, commentId: c.id }).catch(
+                              (err) => {
+                                setActionError(
+                                  err instanceof Error ? err.message : 'Could not remove comment.'
+                                );
+                              }
+                            )
                           }
                           aria-label="Remove comment"
                           className="p-1.5 text-[#71717A] hover:text-[#991B1B] dark:hover:text-[#FCA5A5] rounded transition-colors shrink-0"
@@ -898,7 +1107,7 @@ export function LightboxModal({
                           className="text-xs font-medium text-[#991B1B] dark:text-[#FCA5A5] hover:underline inline-flex items-center gap-1.5"
                         >
                           <Trash2 className="w-3.5 h-3.5" aria-hidden="true" />
-                          Remove Photo (Host Admin)
+                          {photo.mediaType === 'video' ? 'Remove Video (Host Admin)' : 'Remove Photo (Host Admin)'}
                         </button>
                       )}
                     </div>

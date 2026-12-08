@@ -1,16 +1,55 @@
 import { useEffect, useRef, useState } from 'react';
 import type { User } from 'firebase/auth';
-import { Check, KeyRound, ShieldCheck, Trash2, Upload, X } from 'lucide-react';
-import { sha256Hex, uploadPhotoToAlbum } from '../services/albumService';
 import {
+  Camera,
+  Check,
+  Crop,
+  Film,
+  KeyRound,
+  RotateCcw,
+  RotateCw,
+  ShieldCheck,
+  SlidersHorizontal,
+  Sparkles,
+  Trash2,
+  Upload,
+  X,
+  ZoomIn,
+} from 'lucide-react';
+import {
+  sha256Hex,
+  suggestPhotoCaption,
+  uploadPhotoToAlbum,
+  uploadVideoToAlbum,
+} from '../services/albumService';
+import {
+  CHAPTER_LABEL_MAP,
   CHAPTER_OPTIONS,
   FIELD_LIMITS,
   type WeddingChapter,
 } from '../types/album';
+import {
+  computeCropRect,
+  CROP_ASPECT_PRESETS,
+  DEFAULT_PHOTO_CROP,
+  drawFilteredSourceToCanvas,
+  getOrientedDimensions,
+  getOrientedSource,
+  isPhotoCropped,
+  normalizeRotation,
+  PHOTO_FILTER_PRESETS,
+  type CropAspectPreset,
+  type PhotoCropState,
+  type PhotoFilterId,
+  type PhotoRotationDeg,
+} from '../utils/photoFilters';
 
 interface UploadModalProps {
   open: boolean;
   user: User | null;
+  initialMode?: 'photo' | 'video';
+  albumTitle?: string;
+  albumSubtitle?: string;
   passcodeRequired: boolean;
   passcodeSha256: string;
   passcodeUnlocked: boolean;
@@ -19,21 +58,94 @@ interface UploadModalProps {
   onUploaded: (photoId: string) => void;
 }
 
-interface QueuedFile {
+interface QueuedPhoto {
   id: string;
+  kind: 'photo';
   file: File;
+  originalUrl: string;
   previewUrl: string;
+  filterId: PhotoFilterId;
+  crop: PhotoCropState;
   caption: string;
+  tagsText: string;
+  aiHint?: string;
   chapter: WeddingChapter;
   status: 'ready' | 'uploading' | 'done' | 'error';
   errorMsg?: string;
 }
 
-const MAX_BATCH_FILES = 10;
+interface QueuedVideo {
+  id: string;
+  kind: 'video';
+  file: File;
+  previewUrl: string;
+  coverTimeSeconds: number;
+  durationSeconds: number;
+  thumbnailDataUrl: string;
+  caption: string;
+  tagsText: string;
+  chapter: WeddingChapter;
+  status: 'ready' | 'uploading' | 'done' | 'error';
+  errorMsg?: string;
+}
+
+type QueuedItem = QueuedPhoto | QueuedVideo;
+
+const MAX_PHOTO_BATCH = 10;
+const MAX_VIDEO_BATCH = 4;
+const MAX_VIDEO_SIZE_BYTES = 50 * 1024 * 1024;
+
+function formatVideoTime(seconds: number): string {
+  if (!Number.isFinite(seconds) || seconds < 0) return '0:00';
+  const total = Math.floor(seconds);
+  const mins = Math.floor(total / 60);
+  const secs = total % 60;
+  return `${mins}:${String(secs).padStart(2, '0')}`;
+}
+
+async function renderCanvasPreview(
+  file: File,
+  filterId: PhotoFilterId,
+  crop: PhotoCropState = DEFAULT_PHOTO_CROP
+): Promise<string> {
+  if (filterId === 'original' && !isPhotoCropped(crop)) {
+    return '';
+  }
+  const bitmap = await createImageBitmap(file);
+  const oriented = getOrientedDimensions(bitmap.width, bitmap.height, crop.rotation || 0);
+  const { sw, sh } = computeCropRect(oriented.width, oriented.height, crop);
+  const maxDim = 640;
+  let width = Math.round(sw);
+  let height = Math.round(sh);
+  if (width > maxDim || height > maxDim) {
+    if (width >= height) {
+      height = Math.round((height * maxDim) / width);
+      width = maxDim;
+    } else {
+      width = Math.round((width * maxDim) / height);
+      height = maxDim;
+    }
+  }
+  const canvas = document.createElement('canvas');
+  canvas.width = Math.max(1, width);
+  canvas.height = Math.max(1, height);
+  const ctx = canvas.getContext('2d');
+  if (!ctx) {
+    bitmap.close();
+    return '';
+  }
+  const source = getOrientedSource(bitmap, crop.rotation || 0);
+  drawFilteredSourceToCanvas(source, canvas, ctx, filterId, crop);
+  bitmap.close();
+  return canvas.toDataURL('image/jpeg', 0.8);
+}
 
 export function UploadModal({
   open,
   user,
+  initialMode = 'photo',
+  albumTitle,
+  albumSubtitle,
   passcodeRequired,
   passcodeSha256,
   passcodeUnlocked,
@@ -41,15 +153,47 @@ export function UploadModal({
   onClose,
   onUploaded,
 }: UploadModalProps) {
-  const [queue, setQueue] = useState<QueuedFile[]>([]);
+  const [uploadMode, setUploadMode] = useState<'photo' | 'video'>(initialMode);
+  const [queue, setQueue] = useState<QueuedItem[]>([]);
+  const [activePhotoEditorId, setActivePhotoEditorId] = useState<string | null>(null);
+  const [activeVideoEditorId, setActiveVideoEditorId] = useState<string | null>(null);
   const [defaultChapter, setDefaultChapter] = useState<WeddingChapter>('ceremony');
+  const [defaultFilter, setDefaultFilter] = useState<PhotoFilterId>('original');
   const [submitting, setSubmitting] = useState(false);
+  const [suggestingIds, setSuggestingIds] = useState<Record<string, boolean>>({});
   const [error, setError] = useState('');
   const [dragActive, setDragActive] = useState(false);
+  const [isPanning, setIsPanning] = useState(false);
   const [passcodeInput, setPasscodeInput] = useState('');
   const [checkingPasscode, setCheckingPasscode] = useState(false);
   const [passcodeError, setPasscodeError] = useState('');
+
   const inputRef = useRef<HTMLInputElement | null>(null);
+  const studioCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const coverVideoRef = useRef<HTMLVideoElement | null>(null);
+  const bitmapCacheRef = useRef<Record<string, ImageBitmap>>({});
+  const orientedCacheRef = useRef<
+    Record<string, { rotation: PhotoRotationDeg; source: ImageBitmap | HTMLCanvasElement }>
+  >({});
+  const thumbnailTimerRef = useRef<number | null>(null);
+  const panDragRef = useRef<{
+    pointerId: number;
+    photoId: string;
+    startX: number;
+    startY: number;
+    startPanX: number;
+    startPanY: number;
+    scaleX: number;
+    scaleY: number;
+    maxOffsetX: number;
+    maxOffsetY: number;
+  } | null>(null);
+
+  useEffect(() => {
+    if (open) {
+      setUploadMode(initialMode);
+    }
+  }, [open, initialMode]);
 
   useEffect(() => {
     if (!open) return;
@@ -62,64 +206,497 @@ export function UploadModal({
 
   useEffect(() => {
     return () => {
-      queue.forEach((item) => URL.revokeObjectURL(item.previewUrl));
+      queue.forEach((item) => {
+        if (item.kind === 'photo') {
+          URL.revokeObjectURL(item.originalUrl);
+        } else {
+          URL.revokeObjectURL(item.previewUrl);
+        }
+      });
     };
   }, [queue]);
+
+  useEffect(() => {
+    const cache = bitmapCacheRef.current;
+    return () => {
+      Object.values(cache).forEach((bmp) => bmp.close());
+      if (thumbnailTimerRef.current !== null) {
+        window.clearTimeout(thumbnailTimerRef.current);
+      }
+    };
+  }, []);
+
+  const visibleQueue = queue.filter((item) => item.kind === uploadMode);
+  const maxForMode = uploadMode === 'photo' ? MAX_PHOTO_BATCH : MAX_VIDEO_BATCH;
+
+  const activePhotoItem =
+    visibleQueue.find(
+      (i): i is QueuedPhoto => i.kind === 'photo' && i.id === activePhotoEditorId
+    ) ||
+    visibleQueue.find((i): i is QueuedPhoto => i.kind === 'photo') ||
+    null;
+
+  const activeVideoItem =
+    visibleQueue.find(
+      (i): i is QueuedVideo => i.kind === 'video' && i.id === activeVideoEditorId
+    ) ||
+    visibleQueue.find((i): i is QueuedVideo => i.kind === 'video') ||
+    null;
+
+  // Render live interactive crop, rotation & filter canvas for activePhotoItem
+  useEffect(() => {
+    if (!open || uploadMode !== 'photo' || !activePhotoItem) return;
+    let cancelled = false;
+
+    const drawStudio = async () => {
+      let bitmap = bitmapCacheRef.current[activePhotoItem.id];
+      if (!bitmap) {
+        try {
+          bitmap = await createImageBitmap(activePhotoItem.file);
+          if (cancelled) {
+            bitmap.close();
+            return;
+          }
+          bitmapCacheRef.current[activePhotoItem.id] = bitmap;
+        } catch {
+          return;
+        }
+      }
+
+      const rotation = activePhotoItem.crop.rotation || 0;
+      const cachedOriented = orientedCacheRef.current[activePhotoItem.id];
+      const orientedSource =
+        cachedOriented && cachedOriented.rotation === rotation
+          ? cachedOriented.source
+          : getOrientedSource(bitmap, rotation);
+      orientedCacheRef.current[activePhotoItem.id] = {
+        rotation,
+        source: orientedSource,
+      };
+
+      const canvas = studioCanvasRef.current;
+      if (!canvas || cancelled) return;
+
+      const { targetRatio } = computeCropRect(
+        orientedSource.width,
+        orientedSource.height,
+        activePhotoItem.crop
+      );
+
+      const maxBoxW = 460;
+      const maxBoxH = 240;
+      let drawW = maxBoxW;
+      let drawH = drawW / targetRatio;
+      if (drawH > maxBoxH) {
+        drawH = maxBoxH;
+        drawW = drawH * targetRatio;
+      }
+
+      const dpr = Math.min(2, window.devicePixelRatio || 1);
+      canvas.width = Math.max(1, Math.round(drawW * dpr));
+      canvas.height = Math.max(1, Math.round(drawH * dpr));
+
+      const ctx = canvas.getContext('2d');
+      if (!ctx) return;
+
+      drawFilteredSourceToCanvas(
+        orientedSource,
+        canvas,
+        ctx,
+        activePhotoItem.filterId,
+        activePhotoItem.crop
+      );
+
+      // Subtle rule-of-thirds composition guide overlay
+      ctx.save();
+      ctx.strokeStyle = 'rgba(255, 255, 255, 0.28)';
+      ctx.lineWidth = Math.max(1, Math.round(dpr));
+      const w = canvas.width;
+      const h = canvas.height;
+      for (const frac of [1 / 3, 2 / 3]) {
+        const x = Math.round(w * frac) + 0.5;
+        const y = Math.round(h * frac) + 0.5;
+        ctx.beginPath();
+        ctx.moveTo(x, 0);
+        ctx.lineTo(x, h);
+        ctx.stroke();
+        ctx.beginPath();
+        ctx.moveTo(0, y);
+        ctx.lineTo(w, y);
+        ctx.stroke();
+      }
+      ctx.restore();
+    };
+
+    void drawStudio();
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    open,
+    uploadMode,
+    activePhotoItem?.id,
+    activePhotoItem?.file,
+    activePhotoItem?.filterId,
+    activePhotoItem?.crop,
+  ]);
 
   if (!open) return null;
 
   const isLocked = passcodeRequired && !passcodeUnlocked;
 
-  const handleAddFiles = (files: FileList | File[]) => {
+  const handleAddFiles = async (files: FileList | File[]) => {
     const incoming = Array.from(files);
-    const valid = incoming.filter((f) =>
-      ['image/jpeg', 'image/png', 'image/webp'].includes(f.type)
-    );
-    if (valid.length === 0) {
-      setError('Please choose JPEG, PNG, or WebP photographs.');
+    setError('');
+
+    if (uploadMode === 'photo') {
+      const valid = incoming.filter((f) =>
+        ['image/jpeg', 'image/png', 'image/webp'].includes(f.type)
+      );
+      if (valid.length === 0) {
+        setError('Please choose JPEG, PNG, or WebP photographs.');
+        return;
+      }
+
+      const existingCount = queue.filter((i) => i.kind === 'photo').length;
+      const remainingSlots = Math.max(0, MAX_PHOTO_BATCH - existingCount);
+      const sliced = valid.slice(0, remainingSlots);
+      if (valid.length > remainingSlots) {
+        setError(`Up to ${MAX_PHOTO_BATCH} photographs can be queued per batch.`);
+      }
+
+      const nextItems: QueuedPhoto[] = await Promise.all(
+        sliced.map(async (file, idx) => {
+          const originalUrl = URL.createObjectURL(file);
+          const filtered =
+            defaultFilter === 'original'
+              ? ''
+              : await renderCanvasPreview(file, defaultFilter).catch(() => '');
+          return {
+            id: `${Date.now()}_${idx}_${Math.random().toString(36).slice(2, 7)}`,
+            kind: 'photo',
+            file,
+            originalUrl,
+            previewUrl: filtered || originalUrl,
+            filterId: defaultFilter,
+            crop: { ...DEFAULT_PHOTO_CROP },
+            caption: '',
+            tagsText: '',
+            chapter: defaultChapter,
+            status: 'ready',
+          };
+        })
+      );
+
+      setQueue((prev) => [...prev, ...nextItems]);
+      if (nextItems.length > 0) {
+        setActivePhotoEditorId((curr) => curr || nextItems[0].id);
+      }
       return;
     }
 
-    setError('');
-    setQueue((prev) => {
-      const remainingSlots = Math.max(0, MAX_BATCH_FILES - prev.length);
-      const sliced = valid.slice(0, remainingSlots);
-      if (valid.length > remainingSlots) {
-        setError(`Up to ${MAX_BATCH_FILES} photographs can be queued per batch.`);
-      }
-      const nextItems: QueuedFile[] = sliced.map((file, idx) => ({
-        id: `${Date.now()}_${idx}_${Math.random().toString(36).slice(2, 7)}`,
-        file,
-        previewUrl: URL.createObjectURL(file),
-        caption: '',
-        chapter: defaultChapter,
-        status: 'ready',
-      }));
-      return [...prev, ...nextItems];
-    });
+    // Video mode
+    const validVideos = incoming.filter((f) =>
+      ['video/mp4', 'video/webm', 'video/quicktime'].includes(f.type)
+    );
+    if (validVideos.length === 0) {
+      setError('Please choose MP4, WebM, or MOV video files.');
+      return;
+    }
+    const oversized = validVideos.filter((f) => f.size > MAX_VIDEO_SIZE_BYTES);
+    const withinSize = validVideos.filter((f) => f.size <= MAX_VIDEO_SIZE_BYTES);
+    if (oversized.length > 0) {
+      setError('Videos larger than 50 MB were skipped. Keep each clip under 50 MB.');
+    }
+    if (withinSize.length === 0) return;
+
+    const existingVideoCount = queue.filter((i) => i.kind === 'video').length;
+    const remainingVideoSlots = Math.max(0, MAX_VIDEO_BATCH - existingVideoCount);
+    const slicedVideos = withinSize.slice(0, remainingVideoSlots);
+
+    const nextVideos: QueuedVideo[] = slicedVideos.map((file, idx) => ({
+      id: `vid_${Date.now()}_${idx}_${Math.random().toString(36).slice(2, 7)}`,
+      kind: 'video',
+      file,
+      previewUrl: URL.createObjectURL(file),
+      coverTimeSeconds: 0,
+      durationSeconds: 0,
+      thumbnailDataUrl: '',
+      caption: '',
+      tagsText: '',
+      chapter: defaultChapter,
+      status: 'ready',
+    }));
+
+    setQueue((prev) => [...prev, ...nextVideos]);
+    if (nextVideos.length > 0) {
+      setActiveVideoEditorId((curr) => curr || nextVideos[0].id);
+    }
   };
 
   const removeQueueItem = (id: string) => {
+    const cachedBmp = bitmapCacheRef.current[id];
+    if (cachedBmp) {
+      cachedBmp.close();
+      delete bitmapCacheRef.current[id];
+    }
+    delete orientedCacheRef.current[id];
     setQueue((prev) => {
       const target = prev.find((i) => i.id === id);
-      if (target) URL.revokeObjectURL(target.previewUrl);
+      if (target) {
+        URL.revokeObjectURL(
+          target.kind === 'photo' ? target.originalUrl : target.previewUrl
+        );
+      }
       return prev.filter((i) => i.id !== id);
+    });
+    if (activePhotoEditorId === id) {
+      setActivePhotoEditorId(null);
+    }
+    if (activeVideoEditorId === id) {
+      setActiveVideoEditorId(null);
+    }
+  };
+
+  const updateQueueItem = (id: string, patch: Partial<QueuedItem>) => {
+    setQueue((prev) =>
+      prev.map((i) => (i.id === id ? ({ ...i, ...patch } as QueuedItem) : i))
+    );
+  };
+
+  const scheduleThumbnailRefresh = (
+    photoId: string,
+    file: File,
+    filterId: PhotoFilterId,
+    crop: PhotoCropState,
+    originalUrl: string
+  ) => {
+    if (thumbnailTimerRef.current !== null) {
+      window.clearTimeout(thumbnailTimerRef.current);
+    }
+    thumbnailTimerRef.current = window.setTimeout(() => {
+      void renderCanvasPreview(file, filterId, crop)
+        .then((previewDataUrl) => {
+          updateQueueItem(photoId, { previewUrl: previewDataUrl || originalUrl });
+        })
+        .catch(() => {
+          updateQueueItem(photoId, { previewUrl: originalUrl });
+        });
+    }, 100);
+  };
+
+  const handleSelectPhotoFilter = async (photoId: string, filterId: PhotoFilterId) => {
+    const target = queue.find(
+      (i): i is QueuedPhoto => i.kind === 'photo' && i.id === photoId
+    );
+    if (!target || submitting || target.status === 'done') return;
+
+    const previewDataUrl =
+      (await renderCanvasPreview(target.file, filterId, target.crop).catch(() => '')) ||
+      target.originalUrl;
+
+    updateQueueItem(photoId, { filterId, previewUrl: previewDataUrl });
+  };
+
+  const handleUpdateCrop = (
+    photo: QueuedPhoto,
+    nextCropPatch: Partial<PhotoCropState>,
+    refreshThumbnailNow = false
+  ) => {
+    if (submitting || photo.status === 'done') return;
+    const nextCrop: PhotoCropState = {
+      ...photo.crop,
+      ...nextCropPatch,
+    };
+    updateQueueItem(photo.id, { crop: nextCrop });
+    if (refreshThumbnailNow) {
+      scheduleThumbnailRefresh(
+        photo.id,
+        photo.file,
+        photo.filterId,
+        nextCrop,
+        photo.originalUrl
+      );
+    }
+  };
+
+  const handleRotatePhoto = (photo: QueuedPhoto, deltaDeg: -90 | 90) => {
+    if (submitting || photo.status === 'done') return;
+    const nextRotation = normalizeRotation((photo.crop.rotation || 0) + deltaDeg);
+    handleUpdateCrop(
+      photo,
+      { rotation: nextRotation, panX: 0, panY: 0 },
+      true
+    );
+  };
+
+  const captureVideoCoverFrame = (videoEl: HTMLVideoElement, videoId: string) => {
+    if (!videoEl.videoWidth || !videoEl.videoHeight) return;
+    const maxDim = 960;
+    let w = videoEl.videoWidth;
+    let h = videoEl.videoHeight;
+    if (w > maxDim || h > maxDim) {
+      if (w >= h) {
+        h = Math.round((h * maxDim) / w);
+        w = maxDim;
+      } else {
+        w = Math.round((w * maxDim) / h);
+        h = maxDim;
+      }
+    }
+    const canvas = document.createElement('canvas');
+    canvas.width = Math.max(1, w);
+    canvas.height = Math.max(1, h);
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+    ctx.drawImage(videoEl, 0, 0, canvas.width, canvas.height);
+    const dataUrl = canvas.toDataURL('image/jpeg', 0.84);
+    updateQueueItem(videoId, {
+      thumbnailDataUrl: dataUrl,
+      coverTimeSeconds: videoEl.currentTime || 0,
     });
   };
 
-  const updateQueueItem = (id: string, patch: Partial<QueuedFile>) => {
-    setQueue((prev) => prev.map((i) => (i.id === id ? { ...i, ...patch } : i)));
+  const handleCanvasPointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    if (!activePhotoItem || submitting || activePhotoItem.status === 'done') return;
+    const bitmap = bitmapCacheRef.current[activePhotoItem.id];
+    if (!bitmap) return;
+    const canvas = studioCanvasRef.current;
+    if (!canvas) return;
+    const canvasRect = canvas.getBoundingClientRect();
+    if (canvasRect.width <= 0 || canvasRect.height <= 0) return;
+
+    const oriented = getOrientedDimensions(
+      bitmap.width,
+      bitmap.height,
+      activePhotoItem.crop.rotation || 0
+    );
+    const rect = computeCropRect(oriented.width, oriented.height, activePhotoItem.crop);
+    if (rect.maxOffsetX <= 0.5 && rect.maxOffsetY <= 0.5) return;
+
+    canvas.setPointerCapture(e.pointerId);
+    setIsPanning(true);
+    panDragRef.current = {
+      pointerId: e.pointerId,
+      photoId: activePhotoItem.id,
+      startX: e.clientX,
+      startY: e.clientY,
+      startPanX: activePhotoItem.crop.panX,
+      startPanY: activePhotoItem.crop.panY,
+      scaleX: canvasRect.width / rect.sw,
+      scaleY: canvasRect.height / rect.sh,
+      maxOffsetX: rect.maxOffsetX,
+      maxOffsetY: rect.maxOffsetY,
+    };
+  };
+
+  const handleCanvasPointerMove = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    const drag = panDragRef.current;
+    if (!drag || drag.pointerId !== e.pointerId || !activePhotoItem) return;
+    if (activePhotoItem.id !== drag.photoId) return;
+
+    const dx = e.clientX - drag.startX;
+    const dy = e.clientY - drag.startY;
+    const nextPanX =
+      drag.maxOffsetX > 0.5
+        ? Math.min(1, Math.max(-1, drag.startPanX - dx / (drag.scaleX * drag.maxOffsetX)))
+        : drag.startPanX;
+    const nextPanY =
+      drag.maxOffsetY > 0.5
+        ? Math.min(1, Math.max(-1, drag.startPanY - dy / (drag.scaleY * drag.maxOffsetY)))
+        : drag.startPanY;
+
+    handleUpdateCrop(activePhotoItem, { panX: nextPanX, panY: nextPanY }, false);
+  };
+
+  const handleCanvasPointerUp = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    const drag = panDragRef.current;
+    if (!drag || drag.pointerId !== e.pointerId) return;
+    if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+      e.currentTarget.releasePointerCapture(e.pointerId);
+    }
+    panDragRef.current = null;
+    setIsPanning(false);
+
+    if (activePhotoItem && activePhotoItem.id === drag.photoId) {
+      scheduleThumbnailRefresh(
+        activePhotoItem.id,
+        activePhotoItem.file,
+        activePhotoItem.filterId,
+        activePhotoItem.crop,
+        activePhotoItem.originalUrl
+      );
+    }
+  };
+
+  const applyFilterToAllPhotos = async (filterId: PhotoFilterId) => {
+    setDefaultFilter(filterId);
+    const photoTargets = queue.filter(
+      (i): i is QueuedPhoto => i.kind === 'photo' && i.status === 'ready'
+    );
+    for (const item of photoTargets) {
+      const previewDataUrl =
+        (await renderCanvasPreview(item.file, filterId, item.crop).catch(() => '')) ||
+        item.originalUrl;
+      updateQueueItem(item.id, { filterId, previewUrl: previewDataUrl });
+    }
   };
 
   const applyChapterToAll = (chapter: WeddingChapter) => {
     setDefaultChapter(chapter);
-    setQueue((prev) => prev.map((i) => (i.status === 'ready' ? { ...i, chapter } : i)));
+    setQueue((prev) =>
+      prev.map((i) => (i.status === 'ready' ? { ...i, chapter } : i))
+    );
+  };
+
+  const handleSuggestCaption = async (item: QueuedPhoto) => {
+    if (!user || submitting || item.status === 'done' || suggestingIds[item.id]) return;
+    setSuggestingIds((prev) => ({ ...prev, [item.id]: true }));
+    updateQueueItem(item.id, { errorMsg: undefined, aiHint: undefined });
+    setError('');
+    try {
+      const suggestion = await suggestPhotoCaption({
+        user,
+        file: item.file,
+        filterId: item.filterId,
+        crop: item.crop,
+        chapter: item.chapter,
+        albumTitle,
+        albumSubtitle,
+      });
+      const shouldFillTags = !item.tagsText.trim() && suggestion.tags.length > 0;
+      const chapterLabel = CHAPTER_LABEL_MAP[suggestion.chapter];
+      updateQueueItem(item.id, {
+        caption: suggestion.caption,
+        chapter: suggestion.chapter,
+        ...(shouldFillTags ? { tagsText: suggestion.tags.join(', ') } : {}),
+        aiHint: `AI matched “${chapterLabel}”${
+          shouldFillTags ? ` & added ${suggestion.tags.length} scene keywords` : ''
+        }`,
+      });
+    } catch (err) {
+      updateQueueItem(item.id, {
+        errorMsg:
+          err instanceof Error ? err.message : 'Unable to suggest details right now.',
+      });
+    } finally {
+      setSuggestingIds((prev) => ({ ...prev, [item.id]: false }));
+    }
   };
 
   const resetAndClose = () => {
-    queue.forEach((i) => URL.revokeObjectURL(i.previewUrl));
+    Object.values(bitmapCacheRef.current).forEach((bmp) => bmp.close());
+    bitmapCacheRef.current = {};
+    orientedCacheRef.current = {};
+    queue.forEach((i) => {
+      URL.revokeObjectURL(i.kind === 'photo' ? i.originalUrl : i.previewUrl);
+    });
     setQueue([]);
+    setActivePhotoEditorId(null);
+    setActiveVideoEditorId(null);
+    setSuggestingIds({});
     setDefaultChapter('ceremony');
+    setDefaultFilter('original');
     setError('');
     setPasscodeInput('');
     setPasscodeError('');
@@ -157,13 +734,30 @@ export function UploadModal({
       if (item.status === 'done') continue;
       updateQueueItem(item.id, { status: 'uploading', errorMsg: undefined });
       try {
-        const photoId = await uploadPhotoToAlbum({
-          user,
-          file: item.file,
-          caption: item.caption,
-          chapter: item.chapter,
-        });
-        if (!firstUploadedId) firstUploadedId = photoId;
+        const parsedTags = item.tagsText
+          .split(',')
+          .map((t) => t.trim())
+          .filter(Boolean);
+        const uploadedId =
+          item.kind === 'photo'
+            ? await uploadPhotoToAlbum({
+                user,
+                file: item.file,
+                caption: item.caption,
+                chapter: item.chapter,
+                filterId: item.filterId,
+                crop: item.crop,
+                taggedNames: parsedTags,
+              })
+            : await uploadVideoToAlbum({
+                user,
+                file: item.file,
+                caption: item.caption,
+                chapter: item.chapter,
+                thumbnailDataUrl: item.thumbnailDataUrl || undefined,
+                taggedNames: parsedTags,
+              });
+        if (!firstUploadedId) firstUploadedId = uploadedId;
         updateQueueItem(item.id, { status: 'done' });
       } catch (err) {
         failedCount += 1;
@@ -179,11 +773,11 @@ export function UploadModal({
       resetAndClose();
       onUploaded(firstUploadedId);
     } else if (failedCount > 0) {
-      setError(`${failedCount} photograph(s) failed to upload. You can retry or remove them.`);
+      setError(`${failedCount} item(s) failed to upload. You can retry or remove them.`);
     }
   };
 
-  const readyCount = queue.filter((i) => i.status !== 'done').length;
+  const readyTotalCount = queue.filter((i) => i.status !== 'done').length;
 
   return (
     <div
@@ -192,7 +786,7 @@ export function UploadModal({
       aria-modal="true"
       aria-labelledby="upload-modal-title"
     >
-      <div className="bg-white dark:bg-[#141416] border border-[#E7E5E0] dark:border-[#27272A] rounded-2xl max-w-2xl w-full max-h-[90vh] flex flex-col overflow-hidden shadow-2xl">
+      <div className="bg-white dark:bg-[#141416] border border-[#E7E5E0] dark:border-[#27272A] rounded-2xl max-w-3xl w-full max-h-[92vh] flex flex-col overflow-hidden shadow-2xl">
         <div className="flex items-center justify-between px-6 py-5 border-b border-[#E7E5E0] dark:border-[#27272A]">
           <div>
             <h2
@@ -202,7 +796,7 @@ export function UploadModal({
               Share Captured Moments
             </h2>
             <p className="text-xs text-[#52525B] dark:text-[#A1A1AA] mt-0.5">
-              Select up to {MAX_BATCH_FILES} photographs at once · Appears live for all guests
+              Apply editorial B&amp;W or vintage photo filters, or share wedding video clips live
             </p>
           </div>
           <button
@@ -273,6 +867,49 @@ export function UploadModal({
           </form>
         ) : (
           <form onSubmit={handleSubmitBatch} className="flex-1 overflow-y-auto p-6 space-y-5">
+            {/* Photos / Videos Mode Switcher */}
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div
+                className="inline-flex items-center gap-1.5 bg-[#F2EFE9] dark:bg-[#1C1C20] p-1 rounded-xl"
+                role="tablist"
+                aria-label="Upload media type"
+              >
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={uploadMode === 'photo'}
+                  onClick={() => setUploadMode('photo')}
+                  className={`px-3.5 py-2 text-xs font-medium rounded-lg transition-colors inline-flex items-center gap-1.5 whitespace-nowrap ${
+                    uploadMode === 'photo'
+                      ? 'bg-white dark:bg-[#141416] text-[#18181B] dark:text-[#F4F4F5] shadow-xs'
+                      : 'text-[#52525B] dark:text-[#A1A1AA] hover:text-[#18181B] dark:hover:text-[#F4F4F5]'
+                  }`}
+                >
+                  <Camera className="w-3.5 h-3.5" aria-hidden="true" />
+                  Photos ({queue.filter((i) => i.kind === 'photo').length})
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={uploadMode === 'video'}
+                  onClick={() => setUploadMode('video')}
+                  className={`px-3.5 py-2 text-xs font-medium rounded-lg transition-colors inline-flex items-center gap-1.5 whitespace-nowrap ${
+                    uploadMode === 'video'
+                      ? 'bg-white dark:bg-[#141416] text-[#18181B] dark:text-[#F4F4F5] shadow-xs'
+                      : 'text-[#52525B] dark:text-[#A1A1AA] hover:text-[#18181B] dark:hover:text-[#F4F4F5]'
+                  }`}
+                >
+                  <Film className="w-3.5 h-3.5" aria-hidden="true" />
+                  Videos ({queue.filter((i) => i.kind === 'video').length})
+                </button>
+              </div>
+
+              <span className="text-xs text-[#52525B] dark:text-[#A1A1AA] tabular-nums">
+                {visibleQueue.length}/{maxForMode} queued
+              </span>
+            </div>
+
+            {/* File Dropzone */}
             <div
               onDragOver={(e) => {
                 e.preventDefault();
@@ -282,35 +919,326 @@ export function UploadModal({
               onDrop={(e) => {
                 e.preventDefault();
                 setDragActive(false);
-                handleAddFiles(e.dataTransfer.files);
+                void handleAddFiles(e.dataTransfer.files);
               }}
               onClick={() => !submitting && inputRef.current?.click()}
-              className={`border border-dashed rounded-xl p-7 text-center cursor-pointer transition-colors ${
+              className={`border border-dashed rounded-xl p-6 text-center cursor-pointer transition-colors ${
                 dragActive
                   ? 'border-[#1B4332] bg-[#1B4332]/5 dark:border-[#74C69D] dark:bg-[#2D6A4F]/15'
                   : 'border-[#D6D3CD] dark:border-[#3F3F46] bg-[#FAF9F6] dark:bg-[#1C1C20] hover:border-[#1B4332] dark:hover:border-[#74C69D]'
               }`}
             >
-              <Upload className="w-6 h-6 mx-auto mb-2.5 text-[#1B4332] dark:text-[#74C69D]" aria-hidden="true" />
+              <Upload
+                className="w-6 h-6 mx-auto mb-2 text-[#1B4332] dark:text-[#74C69D]"
+                aria-hidden="true"
+              />
               <p className="text-sm font-medium text-[#18181B] dark:text-[#F4F4F5]">
-                Drop photographs here or click to browse
+                {uploadMode === 'photo'
+                  ? 'Drop wedding photographs here or click to browse'
+                  : 'Drop wedding video clips here or click to browse'}
               </p>
               <p className="text-xs text-[#52525B] dark:text-[#A1A1AA] mt-1">
-                JPEG, PNG, or WebP · Multi-select supported ({queue.length}/{MAX_BATCH_FILES} queued)
+                {uploadMode === 'photo'
+                  ? `JPEG, PNG, or WebP · Up to ${MAX_PHOTO_BATCH} photos with B&W & vintage filters`
+                  : `MP4, WebM, or MOV · Up to ${MAX_VIDEO_BATCH} clips (max 50 MB each)`}
               </p>
               <input
                 ref={inputRef}
                 type="file"
                 multiple
-                accept="image/jpeg,image/png,image/webp"
+                accept={
+                  uploadMode === 'photo'
+                    ? 'image/jpeg,image/png,image/webp'
+                    : 'video/mp4,video/webm,video/quicktime'
+                }
                 onChange={(e) => {
-                  if (e.target.files) handleAddFiles(e.target.files);
+                  if (e.target.files) void handleAddFiles(e.target.files);
                   e.target.value = '';
                 }}
                 className="hidden"
               />
             </div>
 
+            {/* Canvas Photo Crop & Filter Studio for Active Photo */}
+            {uploadMode === 'photo' && activePhotoItem && (
+              <div className="bg-[#FAF9F6] dark:bg-[#0B0B0C] border border-[#E7E5E0] dark:border-[#27272A] rounded-2xl p-4 space-y-4">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="text-xs font-semibold text-[#18181B] dark:text-[#F4F4F5] inline-flex items-center gap-1.5">
+                    <SlidersHorizontal
+                      className="w-3.5 h-3.5 text-[#1B4332] dark:text-[#74C69D]"
+                      aria-hidden="true"
+                    />
+                    Canvas Darkroom Crop &amp; Filter Studio
+                  </span>
+                  <div className="flex items-center gap-3">
+                    {isPhotoCropped(activePhotoItem.crop) && (
+                      <button
+                        type="button"
+                        disabled={submitting || activePhotoItem.status === 'done'}
+                        onClick={() =>
+                          handleUpdateCrop(activePhotoItem, { ...DEFAULT_PHOTO_CROP }, true)
+                        }
+                        className="text-xs font-medium text-[#52525B] dark:text-[#A1A1AA] hover:text-[#18181B] dark:hover:text-[#F4F4F5] inline-flex items-center gap-1 whitespace-nowrap"
+                      >
+                        <RotateCcw className="w-3 h-3" aria-hidden="true" />
+                        Reset Frame
+                      </button>
+                    )}
+                    {visibleQueue.length > 1 && (
+                      <button
+                        type="button"
+                        disabled={submitting}
+                        onClick={() => void applyFilterToAllPhotos(activePhotoItem.filterId)}
+                        className="text-xs font-medium text-[#1B4332] dark:text-[#74C69D] hover:underline whitespace-nowrap"
+                      >
+                        Apply “
+                        {
+                          PHOTO_FILTER_PRESETS.find((p) => p.id === activePhotoItem.filterId)
+                            ?.label
+                        }
+                        ” to all photos
+                      </button>
+                    )}
+                  </div>
+                </div>
+
+                <div className="rounded-xl overflow-hidden bg-[#18181B] border border-[#E7E5E0] dark:border-[#27272A] h-64 sm:h-72 p-3 flex flex-col items-center justify-center gap-2 select-none">
+                  <canvas
+                    ref={studioCanvasRef}
+                    onPointerDown={handleCanvasPointerDown}
+                    onPointerMove={handleCanvasPointerMove}
+                    onPointerUp={handleCanvasPointerUp}
+                    onPointerCancel={handleCanvasPointerUp}
+                    aria-label="Interactive photo crop preview — drag to frame"
+                    className={`max-w-full max-h-[228px] w-auto h-auto rounded-lg shadow-lg touch-none ${
+                      isPanning ? 'cursor-grabbing' : 'cursor-grab'
+                    }`}
+                  />
+                  <span className="text-[11px] text-white/70 tabular-nums">
+                    {isPhotoCropped(activePhotoItem.crop)
+                      ? `Drag inside frame to reposition · ${activePhotoItem.crop.zoom.toFixed(2)}× zoom`
+                      : 'Choose an aspect ratio or zoom in to drag & frame'}
+                  </span>
+                </div>
+
+                {/* Aspect Ratio, 90-Degree Rotation & Zoom Framing Row */}
+                <div className="flex flex-col gap-3 pt-1">
+                  <div className="flex flex-wrap items-center justify-between gap-3">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <span className="text-[11px] font-medium text-[#52525B] dark:text-[#A1A1AA] inline-flex items-center gap-1 mr-1">
+                        <Crop className="w-3 h-3 text-[#1B4332] dark:text-[#74C69D]" aria-hidden="true" />
+                        Frame
+                      </span>
+                      {CROP_ASPECT_PRESETS.map((preset) => (
+                        <button
+                          key={preset.id}
+                          type="button"
+                          disabled={submitting || activePhotoItem.status === 'done'}
+                          onClick={() =>
+                            handleUpdateCrop(
+                              activePhotoItem,
+                              {
+                                aspect: preset.id as CropAspectPreset,
+                                panX: 0,
+                                panY: 0,
+                              },
+                              true
+                            )
+                          }
+                          className={`px-2.5 py-1 text-[11px] font-medium rounded-md border transition-colors whitespace-nowrap ${
+                            activePhotoItem.crop.aspect === preset.id
+                              ? 'bg-[#18181B] dark:bg-[#F4F4F5] border-[#18181B] dark:border-[#F4F4F5] text-white dark:text-[#18181B]'
+                              : 'bg-white dark:bg-[#141416] border-[#E7E5E0] dark:border-[#27272A] text-[#52525B] dark:text-[#A1A1AA] hover:text-[#18181B] dark:hover:text-[#F4F4F5]'
+                          }`}
+                        >
+                          {preset.label}
+                        </button>
+                      ))}
+                    </div>
+
+                    <div className="flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        disabled={submitting || activePhotoItem.status === 'done'}
+                        onClick={() => handleRotatePhoto(activePhotoItem, -90)}
+                        aria-label="Rotate photo 90 degrees left"
+                        className="px-2.5 py-1 text-[11px] font-medium rounded-md border border-[#E7E5E0] dark:border-[#27272A] bg-white dark:bg-[#141416] text-[#18181B] dark:text-[#F4F4F5] hover:border-[#1B4332] dark:hover:border-[#74C69D] disabled:opacity-50 inline-flex items-center gap-1 whitespace-nowrap transition-colors"
+                      >
+                        <RotateCcw className="w-3 h-3 text-[#1B4332] dark:text-[#74C69D]" aria-hidden="true" />
+                        90° Left
+                      </button>
+                      <button
+                        type="button"
+                        disabled={submitting || activePhotoItem.status === 'done'}
+                        onClick={() => handleRotatePhoto(activePhotoItem, 90)}
+                        aria-label="Rotate photo 90 degrees right"
+                        className="px-2.5 py-1 text-[11px] font-medium rounded-md border border-[#E7E5E0] dark:border-[#27272A] bg-white dark:bg-[#141416] text-[#18181B] dark:text-[#F4F4F5] hover:border-[#1B4332] dark:hover:border-[#74C69D] disabled:opacity-50 inline-flex items-center gap-1 whitespace-nowrap transition-colors"
+                      >
+                        <RotateCw className="w-3 h-3 text-[#1B4332] dark:text-[#74C69D]" aria-hidden="true" />
+                        90° Right
+                      </button>
+                      {(activePhotoItem.crop.rotation || 0) !== 0 && (
+                        <span className="text-[11px] text-[#52525B] dark:text-[#A1A1AA] tabular-nums ml-1">
+                          {activePhotoItem.crop.rotation}°
+                        </span>
+                      )}
+                    </div>
+                  </div>
+
+                  <label className="flex items-center gap-2 text-xs text-[#52525B] dark:text-[#A1A1AA]">
+                    <ZoomIn className="w-3.5 h-3.5 text-[#1B4332] dark:text-[#74C69D] shrink-0" aria-hidden="true" />
+                    <span className="text-[11px] font-medium">Zoom</span>
+                    <input
+                      type="range"
+                      min={1}
+                      max={3}
+                      step={0.05}
+                      disabled={submitting || activePhotoItem.status === 'done'}
+                      value={activePhotoItem.crop.zoom}
+                      onChange={(e) =>
+                        handleUpdateCrop(
+                          activePhotoItem,
+                          { zoom: Number(e.target.value) },
+                          true
+                        )
+                      }
+                      aria-label="Photo crop zoom"
+                      className="flex-1 max-w-xs accent-[#1B4332] dark:accent-[#74C69D]"
+                    />
+                    <span className="w-10 text-right tabular-nums text-[11px] font-medium text-[#18181B] dark:text-[#F4F4F5]">
+                      {activePhotoItem.crop.zoom.toFixed(1)}×
+                    </span>
+                  </label>
+                </div>
+
+                {/* Film & B&W Filter Presets */}
+                <div className="flex flex-wrap gap-2 pt-2 border-t border-[#E7E5E0] dark:border-[#27272A]">
+                  {PHOTO_FILTER_PRESETS.map((preset) => (
+                    <button
+                      key={preset.id}
+                      type="button"
+                      disabled={submitting || activePhotoItem.status === 'done'}
+                      onClick={() =>
+                        void handleSelectPhotoFilter(activePhotoItem.id, preset.id)
+                      }
+                      className={`px-3 py-1.5 text-xs font-medium rounded-lg border transition-colors whitespace-nowrap ${
+                        activePhotoItem.filterId === preset.id
+                          ? 'bg-[#1B4332] dark:bg-[#2D6A4F] border-[#1B4332] dark:border-[#2D6A4F] text-white'
+                          : 'bg-white dark:bg-[#141416] border-[#E7E5E0] dark:border-[#27272A] text-[#18181B] dark:text-[#F4F4F5] hover:border-[#1B4332] dark:hover:border-[#74C69D]'
+                      }`}
+                    >
+                      {preset.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            )}
+
+            {/* Video Cover Frame Picker for Active Video */}
+            {uploadMode === 'video' && activeVideoItem && (
+              <div className="bg-[#FAF9F6] dark:bg-[#0B0B0C] border border-[#E7E5E0] dark:border-[#27272A] rounded-2xl p-4 space-y-4">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="text-xs font-semibold text-[#18181B] dark:text-[#F4F4F5] inline-flex items-center gap-1.5">
+                    <Film
+                      className="w-3.5 h-3.5 text-[#1B4332] dark:text-[#74C69D]"
+                      aria-hidden="true"
+                    />
+                    Video Cover Frame Scrubber
+                  </span>
+                  {activeVideoItem.thumbnailDataUrl && (
+                    <button
+                      type="button"
+                      disabled={submitting || activeVideoItem.status === 'done'}
+                      onClick={() =>
+                        updateQueueItem(activeVideoItem.id, { thumbnailDataUrl: '' })
+                      }
+                      className="text-xs font-medium text-[#52525B] dark:text-[#A1A1AA] hover:text-[#18181B] dark:hover:text-[#F4F4F5] whitespace-nowrap"
+                    >
+                      Clear Custom Cover
+                    </button>
+                  )}
+                </div>
+
+                <div className="rounded-xl overflow-hidden bg-[#050505] border border-[#E7E5E0] dark:border-[#27272A] h-52 sm:h-60 flex items-center justify-center">
+                  <video
+                    key={activeVideoItem.id}
+                    ref={coverVideoRef}
+                    src={activeVideoItem.previewUrl}
+                    controls
+                    muted
+                    playsInline
+                    preload="metadata"
+                    onLoadedMetadata={(e) => {
+                      const el = e.currentTarget;
+                      const dur = Number.isFinite(el.duration) ? el.duration : 0;
+                      updateQueueItem(activeVideoItem.id, { durationSeconds: dur });
+                      if (!activeVideoItem.thumbnailDataUrl && dur > 0) {
+                        el.currentTime = Math.min(0.4, dur * 0.15);
+                      }
+                    }}
+                    onSeeked={(e) => {
+                      captureVideoCoverFrame(e.currentTarget, activeVideoItem.id);
+                    }}
+                    className="max-h-full max-w-full object-contain"
+                  />
+                </div>
+
+                <div className="flex flex-col sm:flex-row sm:items-center gap-3">
+                  <label className="flex-1 flex items-center gap-2.5 text-xs text-[#52525B] dark:text-[#A1A1AA]">
+                    <span className="text-[11px] font-medium whitespace-nowrap">Scrub Frame</span>
+                    <input
+                      type="range"
+                      min={0}
+                      max={Math.max(0.1, activeVideoItem.durationSeconds || 1)}
+                      step={0.1}
+                      disabled={
+                        submitting ||
+                        activeVideoItem.status === 'done' ||
+                        activeVideoItem.durationSeconds <= 0
+                      }
+                      value={activeVideoItem.coverTimeSeconds}
+                      onChange={(e) => {
+                        const nextSec = Number(e.target.value);
+                        updateQueueItem(activeVideoItem.id, { coverTimeSeconds: nextSec });
+                        if (coverVideoRef.current) {
+                          coverVideoRef.current.currentTime = nextSec;
+                        }
+                      }}
+                      aria-label="Scrub video timestamp for cover frame"
+                      className="flex-1 accent-[#1B4332] dark:accent-[#74C69D]"
+                    />
+                    <span className="text-[11px] font-medium text-[#18181B] dark:text-[#F4F4F5] tabular-nums whitespace-nowrap">
+                      {formatVideoTime(activeVideoItem.coverTimeSeconds)} /{' '}
+                      {formatVideoTime(activeVideoItem.durationSeconds)}
+                    </span>
+                  </label>
+
+                  <div className="flex items-center gap-2.5 shrink-0">
+                    {activeVideoItem.thumbnailDataUrl && (
+                      <img
+                        src={activeVideoItem.thumbnailDataUrl}
+                        alt="Chosen video cover frame"
+                        className="w-16 h-9 rounded-md object-cover border border-[#E7E5E0] dark:border-[#27272A]"
+                      />
+                    )}
+                    <button
+                      type="button"
+                      disabled={submitting || activeVideoItem.status === 'done'}
+                      onClick={() => {
+                        if (coverVideoRef.current) {
+                          captureVideoCoverFrame(coverVideoRef.current, activeVideoItem.id);
+                        }
+                      }}
+                      className="h-8 px-3 rounded-lg border border-[#E7E5E0] dark:border-[#27272A] bg-white dark:bg-[#141416] text-xs font-medium text-[#1B4332] dark:text-[#74C69D] hover:border-[#1B4332] dark:hover:border-[#74C69D] disabled:opacity-50 whitespace-nowrap transition-colors"
+                    >
+                      Set Cover Frame
+                    </button>
+                  </div>
+                </div>
+              </div>
+            )}
+
+            {/* Shared Batch Chapter & Queued Items */}
             {queue.length > 0 && (
               <div className="space-y-4">
                 <div className="flex flex-wrap items-center justify-between gap-2">
@@ -337,37 +1265,104 @@ export function UploadModal({
                 </div>
 
                 <div className="space-y-3">
-                  {queue.map((item, idx) => (
+                  {visibleQueue.map((item, idx) => (
                     <div
                       key={item.id}
-                      className="bg-[#FAF9F6] dark:bg-[#1C1C20] border border-[#E7E5E0] dark:border-[#27272A] rounded-xl p-3.5 flex flex-col sm:flex-row gap-3.5"
+                      className={`bg-[#FAF9F6] dark:bg-[#1C1C20] border rounded-xl p-3.5 flex flex-col sm:flex-row gap-3.5 transition-colors ${
+                        (item.kind === 'photo' && activePhotoItem?.id === item.id) ||
+                        (item.kind === 'video' && activeVideoItem?.id === item.id)
+                          ? 'border-[#1B4332] dark:border-[#74C69D]'
+                          : 'border-[#E7E5E0] dark:border-[#27272A]'
+                      }`}
                     >
-                      <div className="w-full sm:w-24 h-24 rounded-lg overflow-hidden bg-[#18181B] shrink-0">
-                        <img
-                          src={item.previewUrl}
-                          alt={`Selected photograph ${idx + 1}`}
-                          className="w-full h-full object-cover"
-                        />
-                      </div>
+                      {item.kind === 'photo' ? (
+                        <button
+                          type="button"
+                          onClick={() => setActivePhotoEditorId(item.id)}
+                          aria-label={`Select photo ${idx + 1} for filter and crop editing`}
+                          className="w-full sm:w-24 h-24 rounded-lg overflow-hidden bg-[#18181B] shrink-0 focus-visible:outline-2 focus-visible:outline-[#1B4332]"
+                        >
+                          <img
+                            src={item.previewUrl}
+                            alt={`Selected photograph ${idx + 1}`}
+                            className="w-full h-full object-cover"
+                          />
+                        </button>
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={() => setActiveVideoEditorId(item.id)}
+                          aria-label={`Select video ${idx + 1} to pick cover frame`}
+                          className="w-full sm:w-36 h-24 rounded-lg overflow-hidden bg-[#050505] shrink-0 focus-visible:outline-2 focus-visible:outline-[#1B4332]"
+                        >
+                          {item.thumbnailDataUrl ? (
+                            <img
+                              src={item.thumbnailDataUrl}
+                              alt={`Video ${idx + 1} cover frame`}
+                              className="w-full h-full object-cover"
+                            />
+                          ) : (
+                            <video
+                              src={item.previewUrl}
+                              preload="metadata"
+                              muted
+                              playsInline
+                              className="w-full h-full object-cover"
+                            />
+                          )}
+                        </button>
+                      )}
+
                       <div className="flex-1 min-w-0 space-y-2">
-                        <div className="flex items-center justify-between gap-2">
-                          <select
-                            aria-label={`Chapter for photo ${idx + 1}`}
-                            value={item.chapter}
-                            disabled={submitting || item.status === 'done'}
-                            onChange={(e) =>
-                              updateQueueItem(item.id, {
-                                chapter: e.target.value as WeddingChapter,
-                              })
-                            }
-                            className="h-8 rounded-md border border-[#E7E5E0] dark:border-[#27272A] bg-white dark:bg-[#141416] px-2.5 text-xs text-[#18181B] dark:text-[#F4F4F5]"
-                          >
-                            {CHAPTER_OPTIONS.filter((c) => c.id !== 'all').map((c) => (
-                              <option key={c.id} value={c.id}>
-                                {c.label}
-                              </option>
-                            ))}
-                          </select>
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div className="flex items-center gap-2">
+                            <select
+                              aria-label={`Chapter for item ${idx + 1}`}
+                              value={item.chapter}
+                              disabled={submitting || item.status === 'done'}
+                              onChange={(e) =>
+                                updateQueueItem(item.id, {
+                                  chapter: e.target.value as WeddingChapter,
+                                })
+                              }
+                              className="h-8 rounded-md border border-[#E7E5E0] dark:border-[#27272A] bg-white dark:bg-[#141416] px-2.5 text-xs text-[#18181B] dark:text-[#F4F4F5]"
+                            >
+                              {CHAPTER_OPTIONS.filter((c) => c.id !== 'all').map((c) => (
+                                <option key={c.id} value={c.id}>
+                                  {c.label}
+                                </option>
+                              ))}
+                            </select>
+
+                            {item.kind === 'photo' ? (
+                              <button
+                                type="button"
+                                onClick={() => setActivePhotoEditorId(item.id)}
+                                className="text-xs font-medium text-[#1B4332] dark:text-[#74C69D] hover:underline whitespace-nowrap"
+                              >
+                                {
+                                  PHOTO_FILTER_PRESETS.find((p) => p.id === item.filterId)
+                                    ?.label
+                                }
+                                {(item.crop.rotation || 0) !== 0
+                                  ? ` · ${item.crop.rotation}°`
+                                  : ''}
+                                {item.crop.aspect !== 'original' || Math.abs(item.crop.zoom - 1) > 0.01
+                                  ? ` · ${item.crop.aspect === 'original' ? `${item.crop.zoom.toFixed(1)}×` : item.crop.aspect}`
+                                  : ''}
+                              </button>
+                            ) : (
+                              <button
+                                type="button"
+                                onClick={() => setActiveVideoEditorId(item.id)}
+                                className="text-xs font-medium text-[#1B4332] dark:text-[#74C69D] hover:underline whitespace-nowrap"
+                              >
+                                {item.thumbnailDataUrl
+                                  ? `Cover at ${formatVideoTime(item.coverTimeSeconds)}`
+                                  : 'Choose Cover Frame'}
+                              </button>
+                            )}
+                          </div>
 
                           <div className="flex items-center gap-2 text-xs">
                             {item.status === 'uploading' && (
@@ -399,18 +1394,60 @@ export function UploadModal({
                           </div>
                         </div>
 
+                        <div className="flex items-center gap-2">
+                          <input
+                            type="text"
+                            value={item.caption}
+                            disabled={
+                              submitting || item.status === 'done' || Boolean(suggestingIds[item.id])
+                            }
+                            onChange={(e) =>
+                              updateQueueItem(item.id, {
+                                caption: e.target.value.slice(0, FIELD_LIMITS.CAPTION_MAX),
+                              })
+                            }
+                            placeholder={
+                              item.kind === 'photo'
+                                ? 'Add a caption or memory for this photograph...'
+                                : 'Describe this wedding video moment...'
+                            }
+                            className="flex-1 min-w-0 h-9 rounded-lg border border-[#E7E5E0] dark:border-[#27272A] bg-white dark:bg-[#141416] px-3 text-xs text-[#18181B] dark:text-[#F4F4F5] placeholder:text-[#71717A] focus:outline-none focus:border-[#1B4332] dark:focus:border-[#74C69D]"
+                          />
+                          {item.kind === 'photo' && (
+                            <button
+                              type="button"
+                              onClick={() => void handleSuggestCaption(item)}
+                              disabled={
+                                !user ||
+                                submitting ||
+                                item.status === 'done' ||
+                                Boolean(suggestingIds[item.id])
+                              }
+                              title="Analyze photo with AI to suggest caption, chapter, and scene keywords"
+                              className="h-9 px-3 text-xs font-medium rounded-lg border border-[#E7E5E0] dark:border-[#27272A] bg-white dark:bg-[#141416] text-[#1B4332] dark:text-[#74C69D] hover:border-[#1B4332] dark:hover:border-[#74C69D] disabled:opacity-50 disabled:cursor-not-allowed inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 transition-colors"
+                            >
+                              <Sparkles className="w-3.5 h-3.5" aria-hidden="true" />
+                              {suggestingIds[item.id] ? 'Analyzing...' : 'Suggest Details'}
+                            </button>
+                          )}
+                        </div>
                         <input
                           type="text"
-                          value={item.caption}
+                          value={item.tagsText}
                           disabled={submitting || item.status === 'done'}
                           onChange={(e) =>
                             updateQueueItem(item.id, {
-                              caption: e.target.value.slice(0, FIELD_LIMITS.CAPTION_MAX),
+                              tagsText: e.target.value.slice(0, 220),
                             })
                           }
-                          placeholder="Add a caption or memory for this shot..."
-                          className="w-full h-9 rounded-lg border border-[#E7E5E0] dark:border-[#27272A] bg-white dark:bg-[#141416] px-3 text-xs text-[#18181B] dark:text-[#F4F4F5] placeholder:text-[#71717A] focus:outline-none focus:border-[#1B4332] dark:focus:border-[#74C69D]"
+                          placeholder="Who or what's in this moment? (comma-separated)"
+                          className="w-full h-8 rounded-lg border border-[#E7E5E0] dark:border-[#27272A] bg-white dark:bg-[#141416] px-3 text-[11px] text-[#18181B] dark:text-[#F4F4F5] placeholder:text-[#71717A] focus:outline-none focus:border-[#1B4332] dark:focus:border-[#74C69D]"
                         />
+                        {item.kind === 'photo' && item.aiHint && (
+                          <p className="text-[11px] text-[#1B4332] dark:text-[#74C69D]">
+                            {item.aiHint}
+                          </p>
+                        )}
                         {item.errorMsg && (
                           <p className="text-xs text-[#991B1B] dark:text-[#FCA5A5]">
                             {item.errorMsg}
@@ -424,10 +1461,13 @@ export function UploadModal({
             )}
 
             <div className="flex items-start gap-2.5 text-xs text-[#52525B] dark:text-[#A1A1AA] bg-[#FAF9F6] dark:bg-[#1C1C20] border border-[#E7E5E0] dark:border-[#27272A] rounded-xl p-3.5">
-              <ShieldCheck className="w-4 h-4 text-[#1B4332] dark:text-[#74C69D] shrink-0 mt-0.5" aria-hidden="true" />
+              <ShieldCheck
+                className="w-4 h-4 text-[#1B4332] dark:text-[#74C69D] shrink-0 mt-0.5"
+                aria-hidden="true"
+              />
               <p className="leading-relaxed">
-                Shared photographs are preserved in the wedding album. Once uploaded,
-                photos cannot be removed without wedding host consent.
+                Shared photographs and videos are preserved in the wedding album. Once uploaded,
+                items cannot be removed without wedding host consent.
               </p>
             </div>
 
@@ -448,13 +1488,13 @@ export function UploadModal({
               </button>
               <button
                 type="submit"
-                disabled={readyCount === 0 || submitting || !user}
+                disabled={readyTotalCount === 0 || submitting || !user}
                 className="px-5 py-2.5 text-sm font-medium bg-[#1B4332] dark:bg-[#2D6A4F] text-white rounded-lg hover:bg-[#143326] dark:hover:bg-[#245740] disabled:opacity-50 disabled:cursor-not-allowed transition-colors whitespace-nowrap shrink-0 tabular-nums"
               >
                 {submitting
                   ? 'Publishing Batch...'
-                  : readyCount > 1
-                    ? `Publish ${readyCount} Photos`
+                  : readyTotalCount > 1
+                    ? `Publish ${readyTotalCount} Items`
                     : 'Publish to Album'}
               </button>
             </div>

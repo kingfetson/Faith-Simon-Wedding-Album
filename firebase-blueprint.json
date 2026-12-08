@@ -64,6 +64,19 @@
           "maxLength": 254,
           "description": "Admin email address."
         },
+        "roleLabel": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 40,
+          "description": "Display role such as Co-Host, Photographer, or Planner."
+        },
+        "inviteId": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 128,
+          "pattern": "^$|^[a-zA-Z0-9_\\-]+$",
+          "description": "Optional invite document ID used when accepting a co-host invitation."
+        },
         "grantedBy": {
           "type": "string",
           "minLength": 1,
@@ -78,6 +91,62 @@
         }
       },
       "required": ["uid", "email", "grantedBy", "createdAt"]
+    },
+    "CohostInvite": {
+      "title": "CohostInvite",
+      "description": "Email-based invitation granting Host Console permissions when the invitee signs in.",
+      "type": "object",
+      "properties": {
+        "email": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 254,
+          "description": "Lowercase email address of the invited co-host, photographer, or planner."
+        },
+        "roleLabel": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 40,
+          "description": "Role label for the invitee."
+        },
+        "invitedByUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "UID of admin who sent the invite."
+        },
+        "invitedByName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80,
+          "description": "Name of admin who sent the invite."
+        },
+        "status": {
+          "type": "string",
+          "enum": ["pending", "accepted"],
+          "maxLength": 24,
+          "description": "Current invitation state."
+        },
+        "acceptedUid": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 128,
+          "pattern": "^$|^[a-zA-Z0-9_\\-]+$",
+          "description": "UID of the user who accepted the invitation."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of invitation creation."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of last invitation update."
+        }
+      },
+      "required": ["email", "roleLabel", "invitedByUid", "invitedByName", "status", "acceptedUid", "createdAt", "updatedAt"]
     },
     "Photo": {
       "title": "Photo",
@@ -139,6 +208,26 @@
         "isFeatured": {
           "type": "boolean",
           "description": "Whether the hosts pinned this photo to Couple's Picks."
+        },
+        "mediaType": {
+          "type": "string",
+          "enum": ["photo", "video"],
+          "maxLength": 16,
+          "description": "Whether this item is a photograph or a video clip."
+        },
+        "durationSeconds": {
+          "type": "number",
+          "description": "Optional duration in seconds for uploaded video clips."
+        },
+        "thumbnailUrl": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 512,
+          "description": "Optional custom cover frame image URL for uploaded video clips."
+        },
+        "taggedNames": {
+          "type": "array",
+          "description": "Optional list of guest names tagged in this wedding moment (max 10)."
         },
         "status": {
           "type": "string",
@@ -356,6 +445,57 @@
         "createdAt",
         "updatedAt"
       ]
+    },
+    "GuestbookWish": {
+      "title": "GuestbookWish",
+      "description": "Written toast, blessing, or marriage advice signed in the wedding guestbook.",
+      "type": "object",
+      "properties": {
+        "albumId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64,
+          "pattern": "^elena-marcus-2026$",
+          "description": "Target album identifier."
+        },
+        "authorUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Firebase Auth UID of the guestbook signer."
+        },
+        "authorName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80,
+          "description": "Display name of the guest."
+        },
+        "authorAvatar": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 512,
+          "description": "Optional avatar URL of the guest."
+        },
+        "relationship": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 60,
+          "description": "Optional guest relationship or table label."
+        },
+        "message": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 800,
+          "description": "Written guestbook wish or marriage advice."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of guestbook signing."
+        }
+      },
+      "required": ["albumId", "authorUid", "authorName", "authorAvatar", "relationship", "message", "createdAt"]
     }
   },
   "firestore": {
@@ -367,13 +507,17 @@
       "schema": { "$ref": "#/entities/AdminRole" },
       "description": "Additional wedding hosts with consent/removal authority."
     },
+    "/cohostInvites/{inviteId}": {
+      "schema": { "$ref": "#/entities/CohostInvite" },
+      "description": "Email-addressed invitations for co-hosts, photographers, and planners."
+    },
     "/photos/{photoId}": {
       "schema": { "$ref": "#/entities/Photo" },
-      "description": "Shared wedding album photographs."
+      "description": "Shared wedding album photographs and videos."
     },
     "/photos/{photoId}/comments/{commentId}": {
       "schema": { "$ref": "#/entities/Comment" },
-      "description": "Real-time guest comments on a photograph."
+      "description": "Real-time guest comments on a photograph or video."
     },
     "/favorites/{favoriteId}": {
       "schema": { "$ref": "#/entities/Favorite" },
@@ -382,6 +526,10 @@
     "/removalRequests/{requestId}": {
       "schema": { "$ref": "#/entities/RemovalRequest" },
       "description": "Removal consent queue requiring host approval before a photo can be removed."
+    },
+    "/wishes/{wishId}": {
+      "schema": { "$ref": "#/entities/GuestbookWish" },
+      "description": "Written guestbook wishes and toasts for the couple."
     }
   }
 }

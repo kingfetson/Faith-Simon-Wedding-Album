@@ -49,10 +49,38 @@ service cloud.firestore {
 
     function isValidAdmin(data) {
       return data.keys().hasAll(['uid', 'email', 'grantedBy', 'createdAt']) &&
-        data.keys().hasOnly(['uid', 'email', 'grantedBy', 'createdAt']) &&
+        data.keys().hasOnly(['uid', 'email', 'roleLabel', 'inviteId', 'grantedBy', 'createdAt']) &&
         isValidId(data.uid) &&
         data.email is string && data.email.size() >= 3 && data.email.size() <= 254 &&
+        (!('roleLabel' in data) || (data.roleLabel is string && data.roleLabel.size() >= 1 && data.roleLabel.size() <= 40)) &&
+        (!('inviteId' in data) || (data.inviteId is string && data.inviteId.size() <= 128 && (data.inviteId == '' || isValidId(data.inviteId)))) &&
         isValidId(data.grantedBy) &&
+        data.createdAt is timestamp;
+    }
+
+    function isValidCohostInvite(data) {
+      return data.keys().hasAll(['email', 'roleLabel', 'invitedByUid', 'invitedByName', 'status', 'acceptedUid', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['email', 'roleLabel', 'invitedByUid', 'invitedByName', 'status', 'acceptedUid', 'createdAt', 'updatedAt']) &&
+        data.email is string && data.email.size() >= 3 && data.email.size() <= 254 &&
+        data.roleLabel is string && data.roleLabel.size() >= 1 && data.roleLabel.size() <= 40 &&
+        isValidId(data.invitedByUid) &&
+        data.invitedByName is string && data.invitedByName.size() >= 1 && data.invitedByName.size() <= 80 &&
+        data.status is string && data.status in ['pending', 'accepted'] &&
+        data.acceptedUid is string && data.acceptedUid.size() <= 128 &&
+        (data.acceptedUid == '' || isValidId(data.acceptedUid)) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidWish(data) {
+      return data.keys().hasAll(['albumId', 'authorUid', 'authorName', 'authorAvatar', 'relationship', 'message', 'createdAt']) &&
+        data.keys().hasOnly(['albumId', 'authorUid', 'authorName', 'authorAvatar', 'relationship', 'message', 'createdAt']) &&
+        data.albumId is string && data.albumId == 'elena-marcus-2026' &&
+        isValidId(data.authorUid) &&
+        data.authorName is string && data.authorName.size() >= 1 && data.authorName.size() <= 80 &&
+        data.authorAvatar is string && data.authorAvatar.size() <= 512 &&
+        data.relationship is string && data.relationship.size() <= 60 &&
+        data.message is string && data.message.size() >= 3 && data.message.size() <= 800 &&
         data.createdAt is timestamp;
     }
 
@@ -65,7 +93,8 @@ service cloud.firestore {
         ]) &&
         data.keys().hasOnly([
           'albumId', 'imageUrl', 'caption', 'chapter', 'uploaderUid',
-          'uploaderName', 'uploaderAvatar', 'width', 'height', 'isFeatured', 'status',
+          'uploaderName', 'uploaderAvatar', 'width', 'height', 'isFeatured',
+          'mediaType', 'durationSeconds', 'thumbnailUrl', 'taggedNames', 'status',
           'commentCount', 'favoritesCount', 'lastCommentId', 'activeRemovalRequestId',
           'createdAt', 'updatedAt'
         ]) &&
@@ -79,6 +108,14 @@ service cloud.firestore {
         data.width is int && data.width > 0 && data.width <= 20000 &&
         data.height is int && data.height > 0 && data.height <= 20000 &&
         (!('isFeatured' in data) || data.isFeatured is bool) &&
+        (!('mediaType' in data) || (data.mediaType is string && data.mediaType in ['photo', 'video'])) &&
+        (!('durationSeconds' in data) || (data.durationSeconds is number && data.durationSeconds >= 0 && data.durationSeconds <= 3600)) &&
+        (!('thumbnailUrl' in data) || (data.thumbnailUrl is string && data.thumbnailUrl.size() <= 512)) &&
+        (!('taggedNames' in data) || (
+          data.taggedNames is list &&
+          data.taggedNames.size() <= 10 &&
+          (data.taggedNames.size() == 0 || (data.taggedNames[0] is string && data.taggedNames[0].size() >= 1 && data.taggedNames[0].size() <= 50))
+        )) &&
         data.status is string && data.status in ['active', 'removal_requested'] &&
         data.commentCount is int && data.commentCount >= 0 &&
         (!('favoritesCount' in data) || (data.favoritesCount is int && data.favoritesCount >= 0)) &&
@@ -148,12 +185,63 @@ service cloud.firestore {
     match /admins/{adminUid} {
       allow get: if isSignedIn() && isValidId(adminUid) && (isAdmin() || adminUid == request.auth.uid);
       allow list: if isAdmin();
-      allow create: if isAdmin() && isValidId(adminUid) && isValidAdmin(incoming()) &&
+      allow create: if isValidId(adminUid) && isValidAdmin(incoming()) &&
         incoming().uid == adminUid &&
-        incoming().grantedBy == request.auth.uid &&
-        incoming().createdAt == request.time;
+        incoming().createdAt == request.time && (
+          (
+            isAdmin() &&
+            incoming().grantedBy == request.auth.uid
+          ) ||
+          (
+            isVerifiedUser() &&
+            adminUid == request.auth.uid &&
+            incoming().email == request.auth.token.email &&
+            'inviteId' in incoming() &&
+            isValidId(incoming().inviteId) &&
+            exists(/databases/$(database)/documents/cohostInvites/$(incoming().inviteId)) &&
+            get(/databases/$(database)/documents/cohostInvites/$(incoming().inviteId)).data.email == request.auth.token.email &&
+            get(/databases/$(database)/documents/cohostInvites/$(incoming().inviteId)).data.status == 'pending' &&
+            incoming().grantedBy == get(/databases/$(database)/documents/cohostInvites/$(incoming().inviteId)).data.invitedByUid &&
+            getAfter(/databases/$(database)/documents/cohostInvites/$(incoming().inviteId)).data.status == 'accepted' &&
+            getAfter(/databases/$(database)/documents/cohostInvites/$(incoming().inviteId)).data.acceptedUid == request.auth.uid
+          )
+        );
       allow update: if false;
       allow delete: if isAdmin() && isValidId(adminUid) && adminUid != request.auth.uid;
+    }
+
+    // 2b. Co-Host Invitations (PII isolated: strictly readable by admins or matching verified email)
+    match /cohostInvites/{inviteId} {
+      allow get: if isSignedIn() && isValidId(inviteId) && (
+        isAdmin() ||
+        (isVerifiedUser() && existing().email == request.auth.token.email)
+      );
+      allow list: if isSignedIn() && (
+        isAdmin() ||
+        (isVerifiedUser() && existing().email == request.auth.token.email)
+      );
+      allow create: if isAdmin() && isValidId(inviteId) &&
+        isValidCohostInvite(incoming()) &&
+        incoming().invitedByUid == request.auth.uid &&
+        incoming().status == 'pending' &&
+        incoming().acceptedUid == '' &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isVerifiedUser() && isValidId(inviteId) &&
+        isValidCohostInvite(incoming()) &&
+        existing().status == 'pending' &&
+        existing().email == request.auth.token.email &&
+        incoming().email == existing().email &&
+        incoming().roleLabel == existing().roleLabel &&
+        incoming().invitedByUid == existing().invitedByUid &&
+        incoming().invitedByName == existing().invitedByName &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        incoming().status == 'accepted' &&
+        incoming().acceptedUid == request.auth.uid &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['status', 'acceptedUid', 'updatedAt']) &&
+        existsAfter(/databases/$(database)/documents/admins/$(request.auth.uid));
+      allow delete: if isAdmin() && isValidId(inviteId);
     }
 
     // 3. Shared Wedding Photos
@@ -188,6 +276,8 @@ service cloud.firestore {
         incoming().uploaderAvatar == existing().uploaderAvatar &&
         incoming().width == existing().width &&
         incoming().height == existing().height &&
+        (!('mediaType' in existing()) || ('mediaType' in incoming() && incoming().mediaType == existing().mediaType)) &&
+        (!('thumbnailUrl' in existing()) || ('thumbnailUrl' in incoming() && incoming().thumbnailUrl == existing().thumbnailUrl)) &&
         incoming().createdAt == existing().createdAt &&
         incoming().updatedAt == request.time && (
           // Action A (Admin Tier): Moderate photo metadata, featured status, or removal status
@@ -226,6 +316,10 @@ service cloud.firestore {
             'favoritesCount' in existing() &&
             existing().favoritesCount > 0 &&
             incoming().favoritesCount == existing().favoritesCount - 1
+          ) ||
+          // Action E (Guest Tier): Update tagged guests on a wedding moment
+          (
+            incoming().diff(existing()).affectedKeys().hasOnly(['taggedNames', 'updatedAt'])
           )
         );
 
@@ -343,6 +437,24 @@ service cloud.firestore {
         );
 
       allow delete: if isAdmin() && isValidId(requestId);
+    }
+
+    // 7. Written Guestbook Wishes & Toasts
+    match /wishes/{wishId} {
+      allow get: if isSignedIn() && isValidId(wishId) && (
+        isAdmin() ||
+        existing().albumId == 'elena-marcus-2026'
+      );
+      allow list: if isSignedIn() && (
+        isAdmin() ||
+        existing().albumId == 'elena-marcus-2026'
+      );
+      allow create: if isVerifiedUser() && isValidId(wishId) &&
+        isValidWish(incoming()) &&
+        incoming().authorUid == request.auth.uid &&
+        incoming().createdAt == request.time;
+      allow update: if false;
+      allow delete: if isAdmin() && isValidId(wishId);
     }
   }
 }

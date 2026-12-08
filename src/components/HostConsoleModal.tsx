@@ -1,24 +1,44 @@
 import { useEffect, useState } from 'react';
 import type { User } from 'firebase/auth';
 import {
+  collection,
+  limit,
+  onSnapshot,
+  orderBy,
+  query,
+} from 'firebase/firestore';
+import {
   Check,
+  Copy,
   KeyRound,
+  Mail,
   Printer,
   QrCode,
   Settings,
   ShieldCheck,
+  Trash2,
+  UserPlus,
+  Users,
   X,
 } from 'lucide-react';
 import QRCode from 'qrcode';
+import { db, handleFirestoreError, OperationType } from '../firebase';
 import {
   approveRemovalRequest,
+  cancelCohostInvite,
+  createCohostInvite,
   declineRemovalRequest,
+  grantAdminByUid,
+  revokeAdminRole,
   updateAlbumSettings,
 } from '../services/albumService';
 import {
+  BOOTSTRAPPED_ADMIN_EMAIL,
   FIELD_LIMITS,
   HERO_COVER_IMAGE,
+  type AdminRoleRecord,
   type AlbumRecord,
+  type CohostInviteRecord,
   type PhotoRecord,
   type RemovalRequestRecord,
 } from '../types/album';
@@ -33,6 +53,8 @@ interface HostConsoleModalProps {
   onClose: () => void;
 }
 
+const ROLE_PRESETS = ['Co-Host', 'Photographer', 'Wedding Planner', 'Family Host'];
+
 export function HostConsoleModal({
   open,
   adminUser,
@@ -41,10 +63,24 @@ export function HostConsoleModal({
   requests,
   onClose,
 }: HostConsoleModalProps) {
-  const [activeTab, setActiveTab] = useState<'consent' | 'settings' | 'qr'>('consent');
+  const [activeTab, setActiveTab] = useState<'consent' | 'cohosts' | 'settings' | 'qr'>('consent');
   const [notes, setNotes] = useState<Record<string, string>>({});
   const [busyId, setBusyId] = useState<string | null>(null);
   const [error, setError] = useState('');
+
+  // Co-hosts & invites state
+  const [adminsList, setAdminsList] = useState<AdminRoleRecord[]>([]);
+  const [invitesList, setInvitesList] = useState<CohostInviteRecord[]>([]);
+  const [inviteEmail, setInviteEmail] = useState('');
+  const [inviteRole, setInviteRole] = useState('Co-Host');
+  const [inviting, setInviting] = useState(false);
+  const [inviteSuccess, setInviteSuccess] = useState('');
+  const [copiedLink, setCopiedLink] = useState(false);
+  const [showUidForm, setShowUidForm] = useState(false);
+  const [directUid, setDirectUid] = useState('');
+  const [directEmail, setDirectEmail] = useState('');
+  const [directRole, setDirectRole] = useState('Photographer');
+  const [grantingUid, setGrantingUid] = useState(false);
 
   // Settings form state
   const [title, setTitle] = useState(album.title);
@@ -66,8 +102,69 @@ export function HostConsoleModal({
     setPasscodeEnabled(album.passcodeEnabled);
     setPasscodePlaintext('');
     setSettingsSaved(false);
+    setInviteSuccess('');
     setError('');
   }, [open, album]);
+
+  useEffect(() => {
+    if (!open || !adminUser || activeTab !== 'cohosts') return;
+
+    const adminsQuery = query(
+      collection(db, 'admins'),
+      orderBy('createdAt', 'desc'),
+      limit(50)
+    );
+    const unsubAdmins = onSnapshot(
+      adminsQuery,
+      (snap) => {
+        setAdminsList(
+          snap.docs.map((docSnap) => {
+            const d = docSnap.data();
+            return {
+              uid: String(d.uid || docSnap.id),
+              email: String(d.email || ''),
+              roleLabel: String(d.roleLabel || 'Co-Host'),
+              grantedBy: String(d.grantedBy || ''),
+              createdAtMs: d.createdAt?.toMillis ? d.createdAt.toMillis() : Date.now(),
+            };
+          })
+        );
+      },
+      (err) => handleFirestoreError(err, OperationType.LIST, 'admins')
+    );
+
+    const invitesQuery = query(
+      collection(db, 'cohostInvites'),
+      orderBy('createdAt', 'desc'),
+      limit(50)
+    );
+    const unsubInvites = onSnapshot(
+      invitesQuery,
+      (snap) => {
+        setInvitesList(
+          snap.docs.map((docSnap) => {
+            const d = docSnap.data();
+            return {
+              id: docSnap.id,
+              email: String(d.email || ''),
+              roleLabel: String(d.roleLabel || 'Co-Host'),
+              invitedByUid: String(d.invitedByUid || ''),
+              invitedByName: String(d.invitedByName || 'Host'),
+              status: d.status === 'accepted' ? 'accepted' : 'pending',
+              acceptedUid: String(d.acceptedUid || ''),
+              createdAtMs: d.createdAt?.toMillis ? d.createdAt.toMillis() : Date.now(),
+            };
+          })
+        );
+      },
+      (err) => handleFirestoreError(err, OperationType.LIST, 'cohostInvites')
+    );
+
+    return () => {
+      unsubAdmins();
+      unsubInvites();
+    };
+  }, [open, adminUser, activeTab]);
 
   useEffect(() => {
     if (!open) return;
@@ -94,6 +191,7 @@ export function HostConsoleModal({
 
   const pending = requests.filter((r) => r.status === 'pending');
   const resolved = requests.filter((r) => r.status !== 'pending');
+  const pendingInvites = invitesList.filter((inv) => inv.status === 'pending');
 
   const handleApprove = async (req: RemovalRequestRecord) => {
     if (busyId) return;
@@ -129,6 +227,90 @@ export function HostConsoleModal({
     }
   };
 
+  const handleCreateInvite = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (inviting) return;
+    setInviting(true);
+    setError('');
+    setInviteSuccess('');
+    try {
+      const normalized = inviteEmail.trim().toLowerCase();
+      await createCohostInvite({
+        adminUser,
+        email: normalized,
+        roleLabel: inviteRole,
+      });
+      setInviteSuccess(
+        `Invitation saved for ${normalized}. Ask them to open this album and sign in with that Google email to activate ${inviteRole} access.`
+      );
+      setInviteEmail('');
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to send co-host invitation.');
+    } finally {
+      setInviting(false);
+    }
+  };
+
+  const handleGrantDirectUid = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (grantingUid) return;
+    setGrantingUid(true);
+    setError('');
+    setInviteSuccess('');
+    try {
+      await grantAdminByUid({
+        adminUser,
+        targetUid: directUid,
+        targetEmail: directEmail,
+        roleLabel: directRole,
+      });
+      setInviteSuccess(`Host access granted directly for ${directEmail.trim().toLowerCase()}.`);
+      setDirectUid('');
+      setDirectEmail('');
+      setShowUidForm(false);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Could not grant access by user ID.');
+    } finally {
+      setGrantingUid(false);
+    }
+  };
+
+  const handleCancelInvite = async (inviteId: string) => {
+    if (busyId) return;
+    setBusyId(inviteId);
+    setError('');
+    try {
+      await cancelCohostInvite(inviteId);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Could not cancel invitation.');
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const handleRevokeAdmin = async (targetUid: string) => {
+    if (busyId) return;
+    setBusyId(targetUid);
+    setError('');
+    try {
+      await revokeAdminRole({ adminUser, targetUid });
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Could not revoke host role.');
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const handleCopyInviteLink = async () => {
+    try {
+      await navigator.clipboard.writeText(window.location.origin);
+      setCopiedLink(true);
+      window.setTimeout(() => setCopiedLink(false), 2200);
+    } catch {
+      // Ignore clipboard failures
+    }
+  };
+
   const handleSaveSettings = async (e: React.FormEvent) => {
     e.preventDefault();
     if (savingSettings) return;
@@ -156,11 +338,14 @@ export function HostConsoleModal({
 
   const coverChoices = [
     { id: 'default-hero', url: HERO_COVER_IMAGE, label: 'Default Courtyard Portrait' },
-    ...photos.slice(0, 8).map((p) => ({
-      id: p.id,
-      url: p.imageUrl,
-      label: p.caption ? p.caption.slice(0, 42) : p.chapter,
-    })),
+    ...photos
+      .filter((p) => p.mediaType !== 'video')
+      .slice(0, 8)
+      .map((p) => ({
+        id: p.id,
+        url: p.imageUrl,
+        label: p.caption ? p.caption.slice(0, 42) : p.chapter,
+      })),
   ];
 
   return (
@@ -181,7 +366,7 @@ export function HostConsoleModal({
               Host Console
             </h2>
             <p className="text-xs text-[#52525B] dark:text-[#A1A1AA] mt-0.5">
-              Manage removal consent, customize album details, and print reception QR cards
+              Manage removal consent, invite co-hosts or photographers, customize album details, and print QR cards
             </p>
           </div>
           <button
@@ -210,6 +395,20 @@ export function HostConsoleModal({
             >
               <ShieldCheck className="w-3.5 h-3.5" aria-hidden="true" />
               Removal Consent ({pending.length})
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={activeTab === 'cohosts'}
+              onClick={() => setActiveTab('cohosts')}
+              className={`px-3.5 py-2 text-xs font-medium rounded-lg transition-colors inline-flex items-center gap-1.5 whitespace-nowrap tabular-nums ${
+                activeTab === 'cohosts'
+                  ? 'bg-white dark:bg-[#141416] text-[#18181B] dark:text-[#F4F4F5] shadow-xs'
+                  : 'text-[#52525B] dark:text-[#A1A1AA] hover:text-[#18181B] dark:hover:text-[#F4F4F5]'
+              }`}
+            >
+              <Users className="w-3.5 h-3.5" aria-hidden="true" />
+              Co-Hosts
             </button>
             <button
               type="button"
@@ -267,11 +466,21 @@ export function HostConsoleModal({
                         className="bg-[#FAF9F6] dark:bg-[#1C1C20] border border-[#E7E5E0] dark:border-[#27272A] rounded-xl p-4 flex flex-col sm:flex-row gap-4"
                       >
                         <div className="w-full sm:w-28 h-28 rounded-lg overflow-hidden bg-[#18181B] shrink-0">
-                          <ResilientImage
-                            src={req.photoImageUrl}
-                            alt={req.photoCaption || 'Requested photo'}
-                            className="w-full h-full object-cover"
-                          />
+                          {/\.(mp4|webm|mov)$/i.test(req.photoImageUrl) ? (
+                            <video
+                              src={req.photoImageUrl}
+                              preload="metadata"
+                              muted
+                              playsInline
+                              className="w-full h-full object-cover"
+                            />
+                          ) : (
+                            <ResilientImage
+                              src={req.photoImageUrl}
+                              alt={req.photoCaption || 'Requested photo'}
+                              className="w-full h-full object-cover"
+                            />
+                          )}
                         </div>
                         <div className="flex-1 min-w-0 space-y-2.5">
                           <div className="flex flex-wrap items-center gap-2 text-xs text-[#52525B] dark:text-[#A1A1AA]">
@@ -358,6 +567,228 @@ export function HostConsoleModal({
                   </ul>
                 </section>
               )}
+            </div>
+          )}
+
+          {activeTab === 'cohosts' && (
+            <div className="space-y-8 max-w-3xl">
+              {inviteSuccess && (
+                <div className="bg-[#ECFDF5] dark:bg-[#064E3B]/30 border border-[#A7F3D0] dark:border-[#065F46] rounded-xl p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                  <p className="text-xs text-[#065F46] dark:text-[#6EE7B7] leading-relaxed">
+                    {inviteSuccess}
+                  </p>
+                  <button
+                    type="button"
+                    onClick={() => void handleCopyInviteLink()}
+                    className="h-8 px-3 text-xs font-medium bg-white dark:bg-[#141416] border border-[#A7F3D0] dark:border-[#065F46] text-[#065F46] dark:text-[#6EE7B7] rounded-lg inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
+                  >
+                    <Copy className="w-3.5 h-3.5" aria-hidden="true" />
+                    {copiedLink ? 'Link Copied' : 'Copy Album Link'}
+                  </button>
+                </div>
+              )}
+
+              {/* Invite by Email */}
+              <section className="bg-[#FAF9F6] dark:bg-[#1C1C20] border border-[#E7E5E0] dark:border-[#27272A] rounded-xl p-5 space-y-4">
+                <div>
+                  <h3 className="text-sm font-semibold text-[#18181B] dark:text-[#F4F4F5] flex items-center gap-2">
+                    <Mail className="w-4 h-4 text-[#1B4332] dark:text-[#74C69D]" aria-hidden="true" />
+                    Invite Co-Host, Photographer, or Planner
+                  </h3>
+                  <p className="text-xs text-[#52525B] dark:text-[#A1A1AA] mt-1">
+                    Invited collaborators automatically receive host permissions the moment they sign in with their matching Google email.
+                  </p>
+                </div>
+
+                <form onSubmit={handleCreateInvite} className="grid grid-cols-1 sm:grid-cols-12 gap-3">
+                  <div className="sm:col-span-6">
+                    <label htmlFor="cohost-email-input" className="sr-only">
+                      Collaborator Google email
+                    </label>
+                    <input
+                      id="cohost-email-input"
+                      type="email"
+                      required
+                      value={inviteEmail}
+                      onChange={(e) => setInviteEmail(e.target.value)}
+                      placeholder="photographer@studio.com"
+                      className="w-full h-10 rounded-lg border border-[#E7E5E0] dark:border-[#27272A] bg-white dark:bg-[#141416] px-3 text-sm text-[#18181B] dark:text-[#F4F4F5] focus:outline-none focus:border-[#1B4332]"
+                    />
+                  </div>
+                  <div className="sm:col-span-3">
+                    <label htmlFor="cohost-role-select" className="sr-only">
+                      Collaborator role
+                    </label>
+                    <select
+                      id="cohost-role-select"
+                      value={inviteRole}
+                      onChange={(e) => setInviteRole(e.target.value)}
+                      className="w-full h-10 rounded-lg border border-[#E7E5E0] dark:border-[#27272A] bg-white dark:bg-[#141416] px-3 text-sm text-[#18181B] dark:text-[#F4F4F5] focus:outline-none focus:border-[#1B4332]"
+                    >
+                      {ROLE_PRESETS.map((role) => (
+                        <option key={role} value={role}>
+                          {role}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                  <div className="sm:col-span-3">
+                    <button
+                      type="submit"
+                      disabled={inviting}
+                      className="w-full h-10 px-4 text-xs font-medium bg-[#1B4332] dark:bg-[#2D6A4F] text-white rounded-lg hover:bg-[#143326] dark:hover:bg-[#245740] disabled:opacity-50 inline-flex items-center justify-center gap-1.5 whitespace-nowrap"
+                    >
+                      <UserPlus className="w-3.5 h-3.5" aria-hidden="true" />
+                      {inviting ? 'Saving...' : 'Send Invite'}
+                    </button>
+                  </div>
+                </form>
+
+                <div className="pt-1">
+                  <button
+                    type="button"
+                    onClick={() => setShowUidForm((prev) => !prev)}
+                    className="text-xs font-medium text-[#52525B] dark:text-[#A1A1AA] hover:text-[#18181B] dark:hover:text-[#F4F4F5] underline underline-offset-2"
+                  >
+                    {showUidForm ? 'Hide direct user ID form' : 'Or grant host access directly by User ID'}
+                  </button>
+
+                  {showUidForm && (
+                    <form
+                      onSubmit={handleGrantDirectUid}
+                      className="mt-3 pt-3 border-t border-[#E7E5E0] dark:border-[#27272A] grid grid-cols-1 sm:grid-cols-12 gap-2.5"
+                    >
+                      <input
+                        type="text"
+                        required
+                        value={directUid}
+                        onChange={(e) => setDirectUid(e.target.value)}
+                        placeholder="Firebase UID"
+                        aria-label="Firebase user ID"
+                        className="sm:col-span-4 h-9 rounded-lg border border-[#E7E5E0] dark:border-[#27272A] bg-white dark:bg-[#141416] px-3 text-xs text-[#18181B] dark:text-[#F4F4F5] focus:outline-none focus:border-[#1B4332]"
+                      />
+                      <input
+                        type="email"
+                        required
+                        value={directEmail}
+                        onChange={(e) => setDirectEmail(e.target.value)}
+                        placeholder="Email address"
+                        aria-label="Collaborator email"
+                        className="sm:col-span-4 h-9 rounded-lg border border-[#E7E5E0] dark:border-[#27272A] bg-white dark:bg-[#141416] px-3 text-xs text-[#18181B] dark:text-[#F4F4F5] focus:outline-none focus:border-[#1B4332]"
+                      />
+                      <select
+                        value={directRole}
+                        onChange={(e) => setDirectRole(e.target.value)}
+                        aria-label="Direct role label"
+                        className="sm:col-span-2 h-9 rounded-lg border border-[#E7E5E0] dark:border-[#27272A] bg-white dark:bg-[#141416] px-2.5 text-xs text-[#18181B] dark:text-[#F4F4F5] focus:outline-none focus:border-[#1B4332]"
+                      >
+                        {ROLE_PRESETS.map((role) => (
+                          <option key={role} value={role}>
+                            {role}
+                          </option>
+                        ))}
+                      </select>
+                      <button
+                        type="submit"
+                        disabled={grantingUid}
+                        className="sm:col-span-2 h-9 px-3 text-xs font-medium bg-[#18181B] dark:bg-[#F4F4F5] text-white dark:text-[#18181B] rounded-lg hover:bg-[#27272A] dark:hover:bg-white disabled:opacity-50"
+                      >
+                        {grantingUid ? 'Adding...' : 'Grant'}
+                      </button>
+                    </form>
+                  )}
+                </div>
+              </section>
+
+              {/* Pending Invites */}
+              <section className="space-y-3">
+                <h3 className="text-xs font-semibold text-[#18181B] dark:text-[#F4F4F5] tabular-nums">
+                  Pending Email Invitations ({pendingInvites.length})
+                </h3>
+                {pendingInvites.length === 0 ? (
+                  <p className="text-xs text-[#52525B] dark:text-[#A1A1AA]">
+                    No pending invitations right now.
+                  </p>
+                ) : (
+                  <ul className="divide-y divide-[#E7E5E0] dark:divide-[#27272A] border border-[#E7E5E0] dark:border-[#27272A] rounded-xl bg-white dark:bg-[#141416] px-4">
+                    {pendingInvites.map((inv) => (
+                      <li key={inv.id} className="py-3.5 flex items-center justify-between gap-4 text-xs">
+                        <div className="min-w-0">
+                          <p className="font-medium text-[#18181B] dark:text-[#F4F4F5] truncate">
+                            {inv.email}
+                          </p>
+                          <p className="text-[#52525B] dark:text-[#A1A1AA] mt-0.5">
+                            {inv.roleLabel} · Waiting for first Google Sign-In
+                          </p>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => void handleCancelInvite(inv.id)}
+                          disabled={busyId === inv.id}
+                          className="h-8 px-3 text-xs font-medium text-[#991B1B] dark:text-[#FCA5A5] hover:bg-[#FEF2F2] dark:hover:bg-[#450A0A]/40 rounded-lg disabled:opacity-50 inline-flex items-center gap-1 whitespace-nowrap shrink-0"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" aria-hidden="true" />
+                          Cancel
+                        </button>
+                      </li>
+                    ))}
+                  </ul>
+                )}
+              </section>
+
+              {/* Active Hosts & Co-Hosts */}
+              <section className="space-y-3">
+                <h3 className="text-xs font-semibold text-[#18181B] dark:text-[#F4F4F5] tabular-nums">
+                  Active Hosts &amp; Collaborators ({adminsList.length + 1})
+                </h3>
+                <ul className="divide-y divide-[#E7E5E0] dark:divide-[#27272A] border border-[#E7E5E0] dark:border-[#27272A] rounded-xl bg-white dark:bg-[#141416] px-4">
+                  <li className="py-3.5 flex items-center justify-between gap-4 text-xs">
+                    <div className="min-w-0">
+                      <p className="font-medium text-[#18181B] dark:text-[#F4F4F5] truncate">
+                        {BOOTSTRAPPED_ADMIN_EMAIL}
+                      </p>
+                      <p className="text-[#52525B] dark:text-[#A1A1AA] mt-0.5">
+                        Primary Host · Album Owner
+                      </p>
+                    </div>
+                    <span className="text-[#1B4332] dark:text-[#74C69D] font-medium shrink-0">
+                      Permanent
+                    </span>
+                  </li>
+                  {adminsList
+                    .filter((a) => a.email.toLowerCase() !== BOOTSTRAPPED_ADMIN_EMAIL)
+                    .map((adminItem) => {
+                      const isSelf = adminItem.uid === adminUser.uid;
+                      return (
+                        <li
+                          key={adminItem.uid}
+                          className="py-3.5 flex items-center justify-between gap-4 text-xs"
+                        >
+                          <div className="min-w-0">
+                            <p className="font-medium text-[#18181B] dark:text-[#F4F4F5] truncate">
+                              {adminItem.email || adminItem.uid}
+                            </p>
+                            <p className="text-[#52525B] dark:text-[#A1A1AA] mt-0.5">
+                              {adminItem.roleLabel}
+                              {isSelf ? ' · You' : ''}
+                            </p>
+                          </div>
+                          {!isSelf && (
+                            <button
+                              type="button"
+                              onClick={() => void handleRevokeAdmin(adminItem.uid)}
+                              disabled={busyId === adminItem.uid}
+                              className="h-8 px-3 text-xs font-medium text-[#991B1B] dark:text-[#FCA5A5] hover:bg-[#FEF2F2] dark:hover:bg-[#450A0A]/40 rounded-lg disabled:opacity-50 inline-flex items-center gap-1 whitespace-nowrap shrink-0"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" aria-hidden="true" />
+                              Revoke
+                            </button>
+                          )}
+                        </li>
+                      );
+                    })}
+                </ul>
+              </section>
             </div>
           )}
 

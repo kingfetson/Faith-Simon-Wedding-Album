@@ -3,6 +3,7 @@ import {
   Camera,
   Clock,
   Download,
+  Film,
   Heart,
   MessageSquare,
   Plus,
@@ -42,8 +43,9 @@ export function GuestProfileModal({
   onOpenUpload,
   onClose,
 }: GuestProfileModalProps) {
-  const [activeTab, setActiveTab] = useState<'uploaded' | 'favorites'>('uploaded');
+  const [activeTab, setActiveTab] = useState<'uploaded' | 'tagged' | 'favorites'>('uploaded');
   const [zipStatus, setZipStatus] = useState<string | null>(null);
+  const [myMomentsZipStatus, setMyMomentsZipStatus] = useState<string | null>(null);
 
   useEffect(() => {
     setActiveTab('uploaded');
@@ -65,6 +67,19 @@ export function GuestProfileModal({
     );
   }, [allPhotos, target]);
 
+  const taggedPhotos = useMemo(() => {
+    if (!target) return [];
+    const targetLower = target.name.trim().toLowerCase();
+    const firstToken = targetLower.split(/\s+/)[0] || '';
+    if (!targetLower) return [];
+    return allPhotos.filter((p) =>
+      (p.taggedNames || []).some((tag) => {
+        const t = tag.trim().toLowerCase();
+        return t === targetLower || (firstToken.length >= 3 && t.includes(firstToken));
+      })
+    );
+  }, [allPhotos, target]);
+
   const favoritedPhotos = useMemo(() => {
     if (!isOwnProfile) return [];
     return allPhotos.filter((p) => favoritedPhotoIds.has(p.id));
@@ -75,16 +90,36 @@ export function GuestProfileModal({
     [uploadedPhotos]
   );
 
+  const myMoments = useMemo(() => {
+    const map = new Map<string, PhotoRecord>();
+    uploadedPhotos.forEach((p) => map.set(p.id, p));
+    taggedPhotos.forEach((p) => {
+      if (!p.isPreviewOnly) {
+        map.set(p.id, p);
+      }
+    });
+    return Array.from(map.values()).sort((a, b) => b.createdAtMs - a.createdAtMs);
+  }, [uploadedPhotos, taggedPhotos]);
+
   if (!open || !target) return null;
 
   const displayedPhotos =
-    activeTab === 'favorites' && isOwnProfile ? favoritedPhotos : uploadedPhotos;
+    activeTab === 'favorites' && isOwnProfile
+      ? favoritedPhotos
+      : activeTab === 'tagged'
+        ? taggedPhotos
+        : uploadedPhotos;
 
   const handleDownloadCollection = async () => {
-    if (zipStatus || displayedPhotos.length === 0) return;
+    if (zipStatus || myMomentsZipStatus || displayedPhotos.length === 0) return;
     setZipStatus(`0 / ${displayedPhotos.length}`);
     try {
-      const label = activeTab === 'favorites' ? 'favorites' : 'uploads';
+      const label =
+        activeTab === 'favorites'
+          ? 'favorites'
+          : activeTab === 'tagged'
+            ? 'tagged'
+            : 'uploads';
       await downloadPhotosAsZip({
         photos: displayedPhotos,
         zipFilename: `${target.name.toLowerCase().replace(/[^a-z0-9]+/g, '-')}-${label}.zip`,
@@ -92,6 +127,20 @@ export function GuestProfileModal({
       });
     } finally {
       setZipStatus(null);
+    }
+  };
+
+  const handleDownloadMyMoments = async () => {
+    if (myMomentsZipStatus || zipStatus || myMoments.length === 0) return;
+    setMyMomentsZipStatus(`0 / ${myMoments.length}`);
+    try {
+      await downloadPhotosAsZip({
+        photos: myMoments,
+        zipFilename: `${target.name.toLowerCase().replace(/[^a-z0-9]+/g, '-')}-my-moments.zip`,
+        onProgress: (done, total) => setMyMomentsZipStatus(`${done} / ${total}`),
+      });
+    } finally {
+      setMyMomentsZipStatus(null);
     }
   };
 
@@ -151,13 +200,20 @@ export function GuestProfileModal({
         {/* Summary Strip */}
         <div
           className={`grid ${
-            isOwnProfile ? 'grid-cols-3' : 'grid-cols-2'
+            isOwnProfile ? 'grid-cols-2 sm:grid-cols-4' : 'grid-cols-3'
           } divide-x divide-[#E7E5E0] dark:divide-[#27272A] border-b border-[#E7E5E0] dark:border-[#27272A] bg-[#FAF9F6] dark:bg-[#0B0B0C]`}
         >
           <div className="px-6 py-4">
-            <p className="text-xs text-[#52525B] dark:text-[#A1A1AA]">Photos Uploaded</p>
+            <p className="text-xs text-[#52525B] dark:text-[#A1A1AA]">Uploaded</p>
             <p className="font-serif text-2xl sm:text-3xl text-[#18181B] dark:text-[#F4F4F5] mt-0.5 tabular-nums">
               {uploadedPhotos.length}
+            </p>
+          </div>
+
+          <div className="px-6 py-4">
+            <p className="text-xs text-[#52525B] dark:text-[#A1A1AA]">Tagged In</p>
+            <p className="font-serif text-2xl sm:text-3xl text-[#18181B] dark:text-[#F4F4F5] mt-0.5 tabular-nums">
+              {taggedPhotos.length}
             </p>
           </div>
 
@@ -180,25 +236,38 @@ export function GuestProfileModal({
 
         {/* Tabs & Actions */}
         <div className="px-6 pt-4 pb-2 border-b border-[#E7E5E0] dark:border-[#27272A] flex flex-wrap items-center justify-between gap-3">
-          {isOwnProfile ? (
-            <div
-              className="flex items-center gap-1.5 bg-[#F2EFE9] dark:bg-[#1C1C20] p-1 rounded-xl"
-              role="tablist"
-              aria-label="Profile photo views"
+          <div
+            className="flex flex-wrap items-center gap-1.5 bg-[#F2EFE9] dark:bg-[#1C1C20] p-1 rounded-xl"
+            role="tablist"
+            aria-label="Profile media views"
+          >
+            <button
+              type="button"
+              role="tab"
+              aria-selected={activeTab === 'uploaded'}
+              onClick={() => setActiveTab('uploaded')}
+              className={`px-3.5 py-2 text-xs font-medium rounded-lg transition-colors whitespace-nowrap shrink-0 tabular-nums ${
+                activeTab === 'uploaded'
+                  ? 'bg-white dark:bg-[#141416] text-[#18181B] dark:text-[#F4F4F5] shadow-xs'
+                  : 'text-[#52525B] dark:text-[#A1A1AA] hover:text-[#18181B] dark:hover:text-[#F4F4F5]'
+              }`}
             >
-              <button
-                type="button"
-                role="tab"
-                aria-selected={activeTab === 'uploaded'}
-                onClick={() => setActiveTab('uploaded')}
-                className={`px-3.5 py-2 text-xs font-medium rounded-lg transition-colors whitespace-nowrap shrink-0 tabular-nums ${
-                  activeTab === 'uploaded'
-                    ? 'bg-white dark:bg-[#141416] text-[#18181B] dark:text-[#F4F4F5] shadow-xs'
-                    : 'text-[#52525B] dark:text-[#A1A1AA] hover:text-[#18181B] dark:hover:text-[#F4F4F5]'
-                }`}
-              >
-                Uploaded Photos ({uploadedPhotos.length})
-              </button>
+              Uploaded ({uploadedPhotos.length})
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={activeTab === 'tagged'}
+              onClick={() => setActiveTab('tagged')}
+              className={`px-3.5 py-2 text-xs font-medium rounded-lg transition-colors whitespace-nowrap shrink-0 tabular-nums ${
+                activeTab === 'tagged'
+                  ? 'bg-white dark:bg-[#141416] text-[#18181B] dark:text-[#F4F4F5] shadow-xs'
+                  : 'text-[#52525B] dark:text-[#A1A1AA] hover:text-[#18181B] dark:hover:text-[#F4F4F5]'
+              }`}
+            >
+              Tagged Moments ({taggedPhotos.length})
+            </button>
+            {isOwnProfile && (
               <button
                 type="button"
                 role="tab"
@@ -212,23 +281,36 @@ export function GuestProfileModal({
               >
                 Favorited Shots ({favoritedPhotoIds.size})
               </button>
-            </div>
-          ) : (
-            <span className="text-xs font-medium text-[#18181B] dark:text-[#F4F4F5]">
-              Shared Photographs ({uploadedPhotos.length})
-            </span>
-          )}
+            )}
+          </div>
 
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
+            {myMoments.length > 0 && (
+              <button
+                type="button"
+                onClick={() => void handleDownloadMyMoments()}
+                disabled={Boolean(myMomentsZipStatus || zipStatus)}
+                title="Download all photos and videos uploaded by or tagged with this guest"
+                className="px-3.5 py-2 text-xs font-medium bg-[#FAF9F6] dark:bg-[#1C1C20] border border-[#1B4332]/40 dark:border-[#74C69D]/40 text-[#1B4332] dark:text-[#74C69D] rounded-lg hover:border-[#1B4332] dark:hover:border-[#74C69D] disabled:opacity-50 inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 tabular-nums"
+              >
+                <Download className="w-3.5 h-3.5" aria-hidden="true" />
+                {myMomentsZipStatus
+                  ? `Packing ${myMomentsZipStatus}`
+                  : isOwnProfile
+                    ? `Download My Moments (${myMoments.length})`
+                    : `Download All Moments (${myMoments.length})`}
+              </button>
+            )}
+
             {displayedPhotos.length > 0 && (
               <button
                 type="button"
                 onClick={() => void handleDownloadCollection()}
-                disabled={Boolean(zipStatus)}
-                className="px-3.5 py-2 text-xs font-medium bg-[#FAF9F6] dark:bg-[#1C1C20] border border-[#E7E5E0] dark:border-[#27272A] text-[#18181B] dark:text-[#F4F4F5] rounded-lg hover:border-[#1B4332] disabled:opacity-50 inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
+                disabled={Boolean(zipStatus || myMomentsZipStatus)}
+                className="px-3.5 py-2 text-xs font-medium bg-[#FAF9F6] dark:bg-[#1C1C20] border border-[#E7E5E0] dark:border-[#27272A] text-[#18181B] dark:text-[#F4F4F5] rounded-lg hover:border-[#1B4332] disabled:opacity-50 inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 tabular-nums"
               >
                 <Download className="w-3.5 h-3.5" aria-hidden="true" />
-                {zipStatus ? `Packing ${zipStatus}` : 'Download ZIP'}
+                {zipStatus ? `Packing ${zipStatus}` : 'Download Tab ZIP'}
               </button>
             )}
 
@@ -256,14 +338,18 @@ export function GuestProfileModal({
               <p className="font-serif text-xl text-[#18181B] dark:text-[#F4F4F5]">
                 {activeTab === 'favorites'
                   ? 'No favorited shots yet'
-                  : 'No uploaded photographs yet'}
+                  : activeTab === 'tagged'
+                    ? 'No tagged moments yet'
+                    : 'No uploaded photographs yet'}
               </p>
               <p className="text-sm text-[#52525B] dark:text-[#A1A1AA] max-w-md mx-auto">
                 {activeTab === 'favorites'
                   ? 'Click the heart icon on any wedding photograph to bookmark your favorite shots here.'
-                  : isOwnProfile
-                    ? 'Share a captured moment from the celebration and it will appear here in your gallery.'
-                    : 'This guest has not uploaded any live photographs yet.'}
+                  : activeTab === 'tagged'
+                    ? 'Open any wedding photo or video and tag guests to link moments to their profiles.'
+                    : isOwnProfile
+                      ? 'Share a captured moment from the celebration and it will appear here in your gallery.'
+                      : 'This guest has not uploaded any live photographs yet.'}
               </p>
               {isOwnProfile && activeTab === 'uploaded' && (
                 <button
@@ -292,12 +378,28 @@ export function GuestProfileModal({
                   className="group text-left flex flex-col focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#1B4332]"
                 >
                   <div className="relative aspect-[4/3] w-full rounded-xl overflow-hidden bg-[#F2EFE9] dark:bg-[#1C1C20] border border-[#E7E5E0] dark:border-[#27272A]">
-                    <ResilientImage
-                      src={photo.imageUrl}
-                      alt={photo.caption || 'Uploaded wedding moment'}
-                      fallbackTitle={photo.caption}
-                      className="w-full h-full object-cover transition-transform duration-200 group-hover:scale-[1.02]"
-                    />
+                    {photo.mediaType === 'video' ? (
+                      <>
+                        <video
+                          src={photo.imageUrl}
+                          poster={photo.thumbnailUrl || undefined}
+                          preload="metadata"
+                          muted
+                          playsInline
+                          className="w-full h-full object-cover"
+                        />
+                        <span className="absolute top-2.5 left-2.5 w-7 h-7 rounded-full bg-black/65 text-white flex items-center justify-center">
+                          <Film className="w-3.5 h-3.5" aria-hidden="true" />
+                        </span>
+                      </>
+                    ) : (
+                      <ResilientImage
+                        src={photo.imageUrl}
+                        alt={photo.caption || 'Uploaded wedding moment'}
+                        fallbackTitle={photo.caption}
+                        className="w-full h-full object-cover transition-transform duration-200 group-hover:scale-[1.02]"
+                      />
+                    )}
                   </div>
                   <div className="pt-2.5 space-y-1">
                     <div className="flex items-center justify-between gap-2 text-xs text-[#52525B] dark:text-[#A1A1AA]">

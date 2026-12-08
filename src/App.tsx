@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   onAuthStateChanged,
   signInWithPopup,
@@ -15,19 +15,28 @@ import {
   where,
 } from 'firebase/firestore';
 import {
+  ArrowUpDown,
   BookOpen,
   Clock,
+  Feather,
+  Film,
   Heart,
   Lock,
   MessageSquare,
   Moon,
   Play,
   Plus,
+  Search,
   ShieldCheck,
   Sparkles,
   Star,
   Sun,
+  Trash2,
+  Tv,
   User as UserIcon,
+  Users,
+  Video,
+  X,
 } from 'lucide-react';
 import { GuestbookPrintModal } from './components/GuestbookPrintModal';
 import {
@@ -36,6 +45,9 @@ import {
 } from './components/GuestProfileModal';
 import { HostConsoleModal } from './components/HostConsoleModal';
 import { LightboxModal } from './components/LightboxModal';
+import { OfflineIndicator } from './components/OfflineIndicator';
+import { PWAInstallButton } from './components/PWAInstallButton';
+import { ReceptionWallModal } from './components/ReceptionWallModal';
 import { ResilientImage } from './components/ResilientImage';
 import { UploadModal } from './components/UploadModal';
 import {
@@ -46,8 +58,11 @@ import {
   OperationType,
 } from './firebase';
 import {
+  adminDeleteWish,
   checkIsUserAdmin,
+  claimPendingCohostInvite,
   publishOfficialHighlights,
+  submitGuestbookWish,
   togglePhotoFavorite,
 } from './services/albumService';
 import {
@@ -55,8 +70,11 @@ import {
   CHAPTER_LABEL_MAP,
   CHAPTER_OPTIONS,
   CURATED_HIGHLIGHTS,
+  FIELD_LIMITS,
   HERO_COVER_IMAGE,
   type AlbumRecord,
+  type GuestbookWishRecord,
+  type MediaSortOption,
   type PhotoRecord,
   type RemovalRequestRecord,
   type WeddingChapter,
@@ -75,10 +93,34 @@ const DEFAULT_ALBUM: AlbumRecord = {
   seededHighlights: false,
 };
 
+function formatDuration(seconds?: number): string {
+  if (typeof seconds !== 'number' || !Number.isFinite(seconds) || seconds <= 0) {
+    return 'Clip';
+  }
+  const total = Math.round(seconds);
+  const mins = Math.floor(total / 60);
+  const secs = total % 60;
+  return `${mins}:${String(secs).padStart(2, '0')}`;
+}
+
+function sortMediaItems(items: PhotoRecord[], sortBy: MediaSortOption): PhotoRecord[] {
+  const copy = [...items];
+  if (sortBy === 'most_favorited') {
+    copy.sort((a, b) => (b.favoritesCount - a.favoritesCount) || (b.createdAtMs - a.createdAtMs));
+  } else if (sortBy === 'most_discussed') {
+    copy.sort((a, b) => (b.commentCount - a.commentCount) || (b.createdAtMs - a.createdAtMs));
+  } else {
+    copy.sort((a, b) => b.createdAtMs - a.createdAtMs);
+  }
+  return copy;
+}
+
 export default function App() {
   const [theme, setTheme] = useState<'light' | 'dark'>(() => {
     try {
-      return localStorage.getItem(THEME_STORAGE_KEY) === 'dark' ? 'dark' : 'light';
+      const saved = localStorage.getItem(THEME_STORAGE_KEY);
+      if (saved === 'dark' || saved === 'light') return saved;
+      return window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
     } catch {
       return 'light';
     }
@@ -87,15 +129,21 @@ export default function App() {
   const [authReady, setAuthReady] = useState(false);
   const [user, setUser] = useState<User | null>(null);
   const [isAdmin, setIsAdmin] = useState(false);
+  const [signingIn, setSigningIn] = useState(false);
+  const signingInRef = useRef(false);
   const [authError, setAuthError] = useState('');
 
   const [album, setAlbum] = useState<AlbumRecord>(DEFAULT_ALBUM);
   const [livePhotos, setLivePhotos] = useState<PhotoRecord[]>([]);
   const [publishingHighlights, setPublishingHighlights] = useState(false);
   const [removalRequests, setRemovalRequests] = useState<RemovalRequestRecord[]>([]);
+  const [wishes, setWishes] = useState<GuestbookWishRecord[]>([]);
 
   const [activeChapter, setActiveChapter] = useState<WeddingChapter | 'all'>('all');
+  const [sortBy, setSortBy] = useState<MediaSortOption>('newest');
   const [showFavoritesOnly, setShowFavoritesOnly] = useState(false);
+  const [photoSearchQuery, setPhotoSearchQuery] = useState('');
+  const [videoSearchQuery, setVideoSearchQuery] = useState('');
   const [favoritedPhotoIds, setFavoritedPhotoIds] = useState<Set<string>>(() => new Set());
   const [togglingFavoriteIds, setTogglingFavoriteIds] = useState<Set<string>>(() => new Set());
 
@@ -108,20 +156,41 @@ export default function App() {
   });
 
   const [showUploadModal, setShowUploadModal] = useState(false);
+  const [uploadInitialMode, setUploadInitialMode] = useState<'photo' | 'video'>('photo');
   const [showHostConsole, setShowHostConsole] = useState(false);
   const [showGuestbookModal, setShowGuestbookModal] = useState(false);
+  const [showReceptionWall, setShowReceptionWall] = useState(false);
   const [selectedPhotoId, setSelectedPhotoId] = useState<string | null>(null);
   const [launchSlideshow, setLaunchSlideshow] = useState(false);
   const [profileTarget, setProfileTarget] = useState<ProfileTarget | null>(null);
 
+  // Guestbook Wish composer state
+  const [wishRelationship, setWishRelationship] = useState('');
+  const [wishMessage, setWishMessage] = useState('');
+  const [submittingWish, setSubmittingWish] = useState(false);
+  const [wishError, setWishError] = useState('');
+  const [deletingWishId, setDeletingWishId] = useState<string | null>(null);
+
+  const openUploadModal = (mode: 'photo' | 'video' = 'photo') => {
+    setUploadInitialMode(mode);
+    setShowUploadModal(true);
+  };
+
   useEffect(() => {
     document.documentElement.classList.toggle('dark', theme === 'dark');
-    try {
-      localStorage.setItem(THEME_STORAGE_KEY, theme);
-    } catch {
-      // Ignore storage failures
-    }
   }, [theme]);
+
+  const toggleTheme = () => {
+    setTheme((prev) => {
+      const next = prev === 'dark' ? 'light' : 'dark';
+      try {
+        localStorage.setItem(THEME_STORAGE_KEY, next);
+      } catch {
+        // Ignore storage failures
+      }
+      return next;
+    });
+  };
 
   useEffect(() => {
     const unsubscribe = onAuthStateChanged(auth, (currentUser) => {
@@ -132,12 +201,19 @@ export default function App() {
         setAlbum(DEFAULT_ALBUM);
         setLivePhotos([]);
         setRemovalRequests([]);
+        setWishes([]);
         setFavoritedPhotoIds(new Set());
         setShowFavoritesOnly(false);
         return;
       }
-      void checkIsUserAdmin(currentUser)
-        .then((adminFlag) => setIsAdmin(adminFlag))
+      void claimPendingCohostInvite(currentUser)
+        .then((isNowAdmin) => {
+          if (isNowAdmin) {
+            setIsAdmin(true);
+            return;
+          }
+          return checkIsUserAdmin(currentUser).then((adminFlag) => setIsAdmin(adminFlag));
+        })
         .catch(() => setIsAdmin(false));
     });
     return unsubscribe;
@@ -199,6 +275,13 @@ export default function App() {
             width: Number(d.width || 1200),
             height: Number(d.height || 900),
             isFeatured: Boolean(d.isFeatured),
+            mediaType: d.mediaType === 'video' ? 'video' : 'photo',
+            durationSeconds:
+              typeof d.durationSeconds === 'number' ? d.durationSeconds : undefined,
+            thumbnailUrl: String(d.thumbnailUrl || ''),
+            taggedNames: Array.isArray(d.taggedNames)
+              ? d.taggedNames.filter((t): t is string => typeof t === 'string')
+              : [],
             status: d.status === 'removal_requested' ? 'removal_requested' : 'active',
             commentCount: Number(d.commentCount || 0),
             favoritesCount: Number(d.favoritesCount || 0),
@@ -209,6 +292,43 @@ export default function App() {
         });
         items.sort((a, b) => b.createdAtMs - a.createdAtMs);
         setLivePhotos(items);
+      },
+      (error) => {
+        handleFirestoreError(error, OperationType.LIST, path);
+      }
+    );
+
+    return unsubscribe;
+  }, [authReady, user]);
+
+  // Real-time written guestbook wishes subscription
+  useEffect(() => {
+    if (!authReady || !user) return;
+    const path = 'wishes';
+    const wishesQuery = query(
+      collection(db, 'wishes'),
+      where('albumId', '==', ALBUM_ID),
+      limit(100)
+    );
+
+    const unsubscribe = onSnapshot(
+      wishesQuery,
+      (snapshot) => {
+        const items: GuestbookWishRecord[] = snapshot.docs.map((docSnap) => {
+          const d = docSnap.data();
+          return {
+            id: docSnap.id,
+            albumId: String(d.albumId || ALBUM_ID),
+            authorUid: String(d.authorUid || ''),
+            authorName: String(d.authorName || 'Wedding Guest'),
+            authorAvatar: String(d.authorAvatar || ''),
+            relationship: String(d.relationship || ''),
+            message: String(d.message || ''),
+            createdAtMs: d.createdAt?.toMillis ? d.createdAt.toMillis() : Date.now(),
+          };
+        });
+        items.sort((a, b) => b.createdAtMs - a.createdAtMs);
+        setWishes(items);
       },
       (error) => {
         handleFirestoreError(error, OperationType.LIST, path);
@@ -313,17 +433,64 @@ export default function App() {
   }, [user, album.seededHighlights, livePhotos, previewPhotos]);
 
   const featuredPhotos = useMemo(
-    () => allPhotos.filter((p) => p.isFeatured),
+    () => allPhotos.filter((p) => p.isFeatured && p.mediaType !== 'video'),
     [allPhotos]
   );
 
-  const filteredPhotos = useMemo(() => {
+  const filteredAllMedia = useMemo(() => {
     return allPhotos.filter((p) => {
       if (activeChapter !== 'all' && p.chapter !== activeChapter) return false;
       if (showFavoritesOnly && !favoritedPhotoIds.has(p.id)) return false;
       return true;
     });
   }, [allPhotos, activeChapter, showFavoritesOnly, favoritedPhotoIds]);
+
+  const trimmedPhotoSearch = photoSearchQuery.trim().toLowerCase();
+  const trimmedVideoSearch = videoSearchQuery.trim().toLowerCase();
+
+  const chapterPhotos = useMemo(
+    () => filteredAllMedia.filter((p) => p.mediaType !== 'video'),
+    [filteredAllMedia]
+  );
+
+  const chapterVideos = useMemo(
+    () => filteredAllMedia.filter((p) => p.mediaType === 'video'),
+    [filteredAllMedia]
+  );
+
+  const filteredPhotos = useMemo(() => {
+    const matched = !trimmedPhotoSearch
+      ? chapterPhotos
+      : chapterPhotos.filter(
+          (p) =>
+            p.uploaderName.toLowerCase().includes(trimmedPhotoSearch) ||
+            p.caption.toLowerCase().includes(trimmedPhotoSearch) ||
+            (p.taggedNames || []).some((t) => t.toLowerCase().includes(trimmedPhotoSearch))
+        );
+    return sortMediaItems(matched, sortBy);
+  }, [chapterPhotos, trimmedPhotoSearch, sortBy]);
+
+  const filteredVideos = useMemo(() => {
+    const matched = !trimmedVideoSearch
+      ? chapterVideos
+      : chapterVideos.filter(
+          (v) =>
+            v.uploaderName.toLowerCase().includes(trimmedVideoSearch) ||
+            v.caption.toLowerCase().includes(trimmedVideoSearch) ||
+            (v.taggedNames || []).some((t) => t.toLowerCase().includes(trimmedVideoSearch))
+        );
+    return sortMediaItems(matched, sortBy);
+  }, [chapterVideos, trimmedVideoSearch, sortBy]);
+
+  const photoCount = useMemo(
+    () => allPhotos.filter((p) => p.mediaType !== 'video').length,
+    [allPhotos]
+  );
+
+  const videoCount = useMemo(
+    () => allPhotos.filter((p) => p.mediaType === 'video').length,
+    [allPhotos]
+  );
 
   const selectedPhoto = useMemo(
     () => allPhotos.find((p) => p.id === selectedPhotoId) ?? null,
@@ -341,30 +508,97 @@ export default function App() {
   );
 
   const handleSignIn = async () => {
+    if (signingInRef.current) return;
+    signingInRef.current = true;
+    setSigningIn(true);
     setAuthError('');
     try {
       await signInWithPopup(auth, googleProvider);
     } catch (err) {
+      const code = (err as { code?: string } | null)?.code;
+      if (code === 'auth/cancelled-popup-request' || code === 'auth/popup-closed-by-user') {
+        return;
+      }
+      if (code === 'auth/popup-blocked') {
+        setAuthError('Pop-up blocked by your browser. Please allow pop-ups for this site and try again.');
+        return;
+      }
+      if (code === 'auth/unauthorized-domain') {
+        setAuthError('This domain is not authorized for Google Sign-In in Firebase Authentication.');
+        return;
+      }
+      if (code === 'auth/network-request-failed') {
+        setAuthError('Network error during sign-in. Please check your connection and try again.');
+        return;
+      }
       setAuthError(
         err instanceof Error ? err.message : 'Unable to sign in with Google.'
       );
+    } finally {
+      signingInRef.current = false;
+      setSigningIn(false);
     }
   };
 
   const handleSignOut = async () => {
-    await signOut(auth);
-    setSelectedPhotoId(null);
-    setShowUploadModal(false);
-    setShowHostConsole(false);
-    setShowGuestbookModal(false);
-    setProfileTarget(null);
+    try {
+      await signOut(auth);
+      setSelectedPhotoId(null);
+      setShowUploadModal(false);
+      setShowHostConsole(false);
+      setShowGuestbookModal(false);
+      setShowReceptionWall(false);
+      setProfileTarget(null);
+    } catch (err) {
+      setAuthError(
+        err instanceof Error ? err.message : 'Unable to sign out right now.'
+      );
+    }
+  };
+
+  const handleSubmitWish = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!user || submittingWish) return;
+    setSubmittingWish(true);
+    setWishError('');
+    try {
+      await submitGuestbookWish({
+        user,
+        relationship: wishRelationship,
+        message: wishMessage,
+      });
+      setWishRelationship('');
+      setWishMessage('');
+    } catch (err) {
+      setWishError(err instanceof Error ? err.message : 'Could not post guestbook wish.');
+    } finally {
+      setSubmittingWish(false);
+    }
+  };
+
+  const handleDeleteWish = async (wishId: string) => {
+    if (!isAdmin || deletingWishId) return;
+    setDeletingWishId(wishId);
+    setWishError('');
+    try {
+      await adminDeleteWish(wishId);
+    } catch (err) {
+      setWishError(err instanceof Error ? err.message : 'Could not remove wish.');
+    } finally {
+      setDeletingWishId(null);
+    }
   };
 
   const handlePublishHighlights = async () => {
     if (!user || !isAdmin || publishingHighlights) return;
     setPublishingHighlights(true);
+    setAuthError('');
     try {
       await publishOfficialHighlights(user);
+    } catch (err) {
+      setAuthError(
+        err instanceof Error ? err.message : 'Could not publish official highlights.'
+      );
     } finally {
       setPublishingHighlights(false);
     }
@@ -389,6 +623,10 @@ export default function App() {
         photoId: photo.id,
         currentlyFavorited: favoritedPhotoIds.has(photo.id),
       });
+    } catch (err) {
+      setAuthError(
+        err instanceof Error ? err.message : 'Could not update favorite status.'
+      );
     } finally {
       setTogglingFavoriteIds((prev) => {
         const next = new Set(prev);
@@ -421,7 +659,7 @@ export default function App() {
     );
   }, [selectedPhoto, removalRequests]);
 
-  const printModalActive = showHostConsole || showGuestbookModal;
+  const printModalActive = showHostConsole || showGuestbookModal || showReceptionWall;
   const passcodeRequired = Boolean(album.passcodeEnabled && album.passcodeSha256 && !isAdmin);
   const passcodeUnlocked =
     !passcodeRequired || unlockedPasscodeHash === album.passcodeSha256;
@@ -444,19 +682,25 @@ export default function App() {
 
           <nav
             aria-label="Primary"
-            className="hidden md:flex items-center gap-7 text-sm font-medium text-[#52525B] dark:text-[#A1A1AA]"
+            className="hidden md:flex items-center gap-6 text-sm font-medium text-[#52525B] dark:text-[#A1A1AA]"
           >
             <a
               href="#gallery"
               className="hover:text-[#18181B] dark:hover:text-[#F4F4F5] hover:underline underline-offset-4 transition-colors whitespace-nowrap shrink-0"
             >
-              Gallery
+              Photos
             </a>
             <a
-              href="#chapters"
+              href="#videos"
               className="hover:text-[#18181B] dark:hover:text-[#F4F4F5] hover:underline underline-offset-4 transition-colors whitespace-nowrap shrink-0"
             >
-              Chapters
+              Videos
+            </a>
+            <a
+              href="#wishes"
+              className="hover:text-[#18181B] dark:hover:text-[#F4F4F5] hover:underline underline-offset-4 transition-colors whitespace-nowrap shrink-0"
+            >
+              Wishes
             </a>
             <a
               href="#policy"
@@ -476,7 +720,7 @@ export default function App() {
             {user ? (
               <button
                 type="button"
-                onClick={() => setShowUploadModal(true)}
+                onClick={() => openUploadModal('photo')}
                 className="px-4 py-2 text-xs font-medium bg-[#1B4332] dark:bg-[#2D6A4F] text-white rounded-lg hover:bg-[#143326] dark:hover:bg-[#245740] transition-colors inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
               >
                 <Plus className="w-3.5 h-3.5" aria-hidden="true" />
@@ -486,9 +730,10 @@ export default function App() {
               <button
                 type="button"
                 onClick={handleSignIn}
-                className="px-4 py-2 text-xs font-medium bg-[#1B4332] dark:bg-[#2D6A4F] text-white rounded-lg hover:bg-[#143326] dark:hover:bg-[#245740] transition-colors whitespace-nowrap shrink-0"
+                disabled={signingIn}
+                className="px-4 py-2 text-xs font-medium bg-[#1B4332] dark:bg-[#2D6A4F] text-white rounded-lg hover:bg-[#143326] dark:hover:bg-[#245740] disabled:opacity-60 transition-colors whitespace-nowrap shrink-0"
               >
-                Sign In to Share
+                {signingIn ? 'Signing In...' : 'Sign In to Share'}
               </button>
             )}
           </div>
@@ -501,9 +746,29 @@ export default function App() {
           <div className="grid grid-cols-1 lg:grid-cols-12 gap-8 items-stretch">
             <div className="lg:col-span-5 flex flex-col justify-between py-2 lg:py-6">
               <div>
-                <p className="text-xs font-medium text-[#52525B] dark:text-[#A1A1AA] mb-4">
-                  {album.subtitle}
-                </p>
+                <div className="flex items-center justify-between gap-3 mb-4">
+                  <p className="text-xs font-medium text-[#52525B] dark:text-[#A1A1AA]">
+                    {album.subtitle}
+                  </p>
+                  <button
+                    type="button"
+                    onClick={toggleTheme}
+                    aria-label={theme === 'dark' ? 'Switch to light mode' : 'Switch to dark mode'}
+                    className="px-3 py-1.5 text-xs font-medium rounded-lg bg-white dark:bg-[#141416] border border-[#E7E5E0] dark:border-[#27272A] text-[#18181B] dark:text-[#F4F4F5] hover:border-[#1B4332] dark:hover:border-[#74C69D] transition-colors inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
+                  >
+                    {theme === 'dark' ? (
+                      <>
+                        <Sun className="w-3.5 h-3.5 text-[#FCD34D]" aria-hidden="true" />
+                        Light Mode
+                      </>
+                    ) : (
+                      <>
+                        <Moon className="w-3.5 h-3.5 text-[#52525B]" aria-hidden="true" />
+                        Dark Mode
+                      </>
+                    )}
+                  </button>
+                </div>
                 <h1 className="font-serif text-[clamp(2.5rem,4.4vw,4rem)] leading-[1.06] tracking-tight text-[#18181B] dark:text-[#F4F4F5] text-balance mb-6">
                   Every candid moment, gathered in one living album.
                 </h1>
@@ -518,7 +783,7 @@ export default function App() {
                   {user ? (
                     <button
                       type="button"
-                      onClick={() => setShowUploadModal(true)}
+                      onClick={() => openUploadModal('photo')}
                       className="px-6 py-3 text-sm font-medium bg-[#1B4332] dark:bg-[#2D6A4F] text-white rounded-lg hover:bg-[#143326] dark:hover:bg-[#245740] transition-colors inline-flex items-center gap-2 whitespace-nowrap shrink-0"
                     >
                       <Plus className="w-4 h-4" aria-hidden="true" />
@@ -528,9 +793,10 @@ export default function App() {
                     <button
                       type="button"
                       onClick={handleSignIn}
-                      className="px-6 py-3 text-sm font-medium bg-[#1B4332] dark:bg-[#2D6A4F] text-white rounded-lg hover:bg-[#143326] dark:hover:bg-[#245740] transition-colors whitespace-nowrap shrink-0"
+                      disabled={signingIn}
+                      className="px-6 py-3 text-sm font-medium bg-[#1B4332] dark:bg-[#2D6A4F] text-white rounded-lg hover:bg-[#143326] dark:hover:bg-[#245740] disabled:opacity-60 transition-colors whitespace-nowrap shrink-0"
                     >
-                      Join Album with Google
+                      {signingIn ? 'Opening Google Sign-In...' : 'Join Album with Google'}
                     </button>
                   )}
 
@@ -573,21 +839,21 @@ export default function App() {
           {/* 4-Column Summary Strip below Hero Split */}
           <div className="mt-12 grid grid-cols-2 lg:grid-cols-4 gap-6 py-6 border-y border-[#E7E5E0] dark:border-[#27272A]">
             <div>
-              <p className="text-xs text-[#52525B] dark:text-[#A1A1AA]">Moments Captured</p>
+              <p className="text-xs text-[#52525B] dark:text-[#A1A1AA]">Photos Shared</p>
               <p className="font-serif text-3xl text-[#18181B] dark:text-[#F4F4F5] mt-1 tabular-nums">
-                {allPhotos.length}
+                {photoCount}
+              </p>
+            </div>
+            <div>
+              <p className="text-xs text-[#52525B] dark:text-[#A1A1AA]">Wedding Videos</p>
+              <p className="font-serif text-3xl text-[#18181B] dark:text-[#F4F4F5] mt-1 tabular-nums">
+                {videoCount}
               </p>
             </div>
             <div>
               <p className="text-xs text-[#52525B] dark:text-[#A1A1AA]">Real-Time Notes</p>
               <p className="font-serif text-3xl text-[#18181B] dark:text-[#F4F4F5] mt-1 tabular-nums">
                 {totalComments}
-              </p>
-            </div>
-            <div>
-              <p className="text-xs text-[#52525B] dark:text-[#A1A1AA]">Album Chapters</p>
-              <p className="font-serif text-3xl text-[#18181B] dark:text-[#F4F4F5] mt-1 tabular-nums">
-                5
               </p>
             </div>
             <div>
@@ -659,6 +925,37 @@ export default function App() {
                 </button>
               )}
 
+              {allPhotos.length > 0 && (
+                <button
+                  type="button"
+                  onClick={() => setShowReceptionWall(true)}
+                  className="px-3.5 py-2 text-xs font-medium rounded-lg bg-white dark:bg-[#141416] border border-[#E7E5E0] dark:border-[#27272A] text-[#18181B] dark:text-[#F4F4F5] hover:border-[#1B4332] dark:hover:border-[#74C69D] transition-colors inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
+                >
+                  <Tv
+                    className="w-3.5 h-3.5 text-[#1B4332] dark:text-[#74C69D]"
+                    aria-hidden="true"
+                  />
+                  Reception Wall
+                </button>
+              )}
+
+              <div className="relative inline-flex items-center">
+                <ArrowUpDown
+                  className="w-3.5 h-3.5 text-[#1B4332] dark:text-[#74C69D] absolute left-3 pointer-events-none"
+                  aria-hidden="true"
+                />
+                <select
+                  value={sortBy}
+                  onChange={(e) => setSortBy(e.target.value as MediaSortOption)}
+                  aria-label="Sort photos and videos"
+                  className="pl-8 pr-3 py-2 text-xs font-medium rounded-lg bg-white dark:bg-[#141416] border border-[#E7E5E0] dark:border-[#27272A] text-[#18181B] dark:text-[#F4F4F5] hover:border-[#1B4332] dark:hover:border-[#74C69D] focus:outline-none focus:border-[#1B4332] dark:focus:border-[#74C69D] transition-colors"
+                >
+                  <option value="newest">Newest First</option>
+                  <option value="most_favorited">Most Favorited</option>
+                  <option value="most_discussed">Most Discussed</option>
+                </select>
+              </div>
+
               <button
                 type="button"
                 onClick={() => setShowGuestbookModal(true)}
@@ -671,9 +968,11 @@ export default function App() {
                 Guestbook &amp; ZIP
               </button>
 
+              <PWAInstallButton />
+
               <button
                 type="button"
-                onClick={() => setTheme((prev) => (prev === 'dark' ? 'light' : 'dark'))}
+                onClick={toggleTheme}
                 aria-label={theme === 'dark' ? 'Switch to light mode' : 'Switch to dark mode'}
                 className="px-3 py-2 text-xs font-medium rounded-lg bg-white dark:bg-[#141416] border border-[#E7E5E0] dark:border-[#27272A] text-[#18181B] dark:text-[#F4F4F5] hover:border-[#1B4332] dark:hover:border-[#74C69D] transition-colors inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
               >
@@ -808,54 +1107,120 @@ export default function App() {
           </section>
         )}
 
-        {/* Natural Masonry Photo Gallery */}
-        <section id="gallery" className="max-w-[1280px] mx-auto px-6 pb-16">
-          {filteredPhotos.length === 0 ? (
-            <div className="bg-white dark:bg-[#141416] border border-[#E7E5E0] dark:border-[#27272A] rounded-2xl p-12 text-center">
-              <p className="font-serif text-2xl text-[#18181B] dark:text-[#F4F4F5] mb-2">
-                No photographs in this chapter yet
+        {/* Photographs Grid (#gallery) */}
+        <section id="gallery" className="max-w-[1280px] mx-auto px-6 pb-14">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 mb-6">
+            <div>
+              <h2 className="font-serif text-2xl text-[#18181B] dark:text-[#F4F4F5]">
+                Photographs
+              </h2>
+              <p className="text-xs text-[#52525B] dark:text-[#A1A1AA] mt-0.5 tabular-nums">
+                {trimmedPhotoSearch
+                  ? `${filteredPhotos.length} of ${chapterPhotos.length} photographs matching`
+                  : `${filteredPhotos.length} ${
+                      filteredPhotos.length === 1 ? 'photograph' : 'photographs'
+                    } in view`}
               </p>
-              <p className="text-sm text-[#52525B] dark:text-[#A1A1AA] mb-6">
-                Be the first guest to upload a moment from this part of the celebration.
-              </p>
+            </div>
+            <div className="flex items-center gap-2.5 w-full sm:w-auto">
+              <div className="relative flex-1 sm:w-64">
+                <Search
+                  className="w-3.5 h-3.5 text-[#71717A] dark:text-[#A1A1AA] absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none"
+                  aria-hidden="true"
+                />
+                <input
+                  type="text"
+                  value={photoSearchQuery}
+                  onChange={(e) => setPhotoSearchQuery(e.target.value)}
+                  placeholder="Search name, tag, or caption..."
+                  aria-label="Search photographs by uploader, tagged guest, or caption"
+                  className="w-full pl-8 pr-8 py-2 text-xs rounded-lg bg-white dark:bg-[#141416] border border-[#E7E5E0] dark:border-[#27272A] text-[#18181B] dark:text-[#F4F4F5] placeholder:text-[#71717A] dark:placeholder:text-[#71717A] focus:outline-none focus:border-[#1B4332] dark:focus:border-[#74C69D] transition-colors"
+                />
+                {photoSearchQuery && (
+                  <button
+                    type="button"
+                    onClick={() => setPhotoSearchQuery('')}
+                    aria-label="Clear photograph search"
+                    className="absolute right-2 top-1/2 -translate-y-1/2 p-1 rounded text-[#71717A] hover:text-[#18181B] dark:hover:text-[#F4F4F5] transition-colors"
+                  >
+                    <X className="w-3.5 h-3.5" aria-hidden="true" />
+                  </button>
+                )}
+              </div>
               <button
                 type="button"
-                onClick={() => (user ? setShowUploadModal(true) : void handleSignIn())}
-                className="px-5 py-2.5 text-sm font-medium bg-[#1B4332] dark:bg-[#2D6A4F] text-white rounded-lg hover:bg-[#143326] dark:hover:bg-[#245740] transition-colors"
+                disabled={!user && signingIn}
+                onClick={() => (user ? openUploadModal('photo') : void handleSignIn())}
+                className="px-3.5 py-2 text-xs font-medium rounded-lg bg-white dark:bg-[#141416] border border-[#E7E5E0] dark:border-[#27272A] text-[#18181B] dark:text-[#F4F4F5] hover:border-[#1B4332] dark:hover:border-[#74C69D] disabled:opacity-60 transition-colors inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
               >
-                {user ? 'Upload Moments' : 'Sign In to Upload'}
+                <Plus className="w-3.5 h-3.5 text-[#1B4332] dark:text-[#74C69D]" aria-hidden="true" />
+                {user ? 'Add Photos' : signingIn ? 'Signing In...' : 'Sign In to Add'}
               </button>
             </div>
+          </div>
+
+          {filteredPhotos.length === 0 ? (
+            trimmedPhotoSearch ? (
+              <div className="bg-white dark:bg-[#141416] border border-[#E7E5E0] dark:border-[#27272A] rounded-2xl p-12 text-center">
+                <p className="font-serif text-2xl text-[#18181B] dark:text-[#F4F4F5] mb-2">
+                  No matching photographs
+                </p>
+                <p className="text-sm text-[#52525B] dark:text-[#A1A1AA] mb-6">
+                  No photographs matched “{photoSearchQuery.trim()}” in this view.
+                </p>
+                <button
+                  type="button"
+                  onClick={() => setPhotoSearchQuery('')}
+                  className="px-5 py-2.5 text-sm font-medium bg-white dark:bg-[#1C1C20] border border-[#E7E5E0] dark:border-[#27272A] text-[#18181B] dark:text-[#F4F4F5] rounded-lg hover:border-[#1B4332] dark:hover:border-[#74C69D] transition-colors"
+                >
+                  Clear Search
+                </button>
+              </div>
+            ) : (
+              <div className="bg-white dark:bg-[#141416] border border-[#E7E5E0] dark:border-[#27272A] rounded-2xl p-12 text-center">
+                <p className="font-serif text-2xl text-[#18181B] dark:text-[#F4F4F5] mb-2">
+                  No photographs in this chapter yet
+                </p>
+                <p className="text-sm text-[#52525B] dark:text-[#A1A1AA] mb-6">
+                  Be the first guest to upload a filtered moment from this part of the celebration.
+                </p>
+                <button
+                  type="button"
+                  disabled={!user && signingIn}
+                  onClick={() => (user ? openUploadModal('photo') : void handleSignIn())}
+                  className="px-5 py-2.5 text-sm font-medium bg-[#1B4332] dark:bg-[#2D6A4F] text-white rounded-lg hover:bg-[#143326] dark:hover:bg-[#245740] disabled:opacity-60 transition-colors"
+                >
+                  {user ? 'Upload Photos' : signingIn ? 'Signing In...' : 'Sign In to Upload'}
+                </button>
+              </div>
+            )
           ) : (
-            <div className="columns-1 md:columns-2 lg:columns-3 gap-6">
+            <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-4 gap-6">
               {filteredPhotos.map((photo) => {
                 const isFavorited = favoritedPhotoIds.has(photo.id);
                 const isToggling = togglingFavoriteIds.has(photo.id);
                 return (
-                  <article
-                    key={photo.id}
-                    className="group break-inside-avoid mb-8 flex flex-col"
-                  >
-                    <div className="relative w-full rounded-2xl overflow-hidden bg-[#F2EFE9] dark:bg-[#1C1C20] border border-[#E7E5E0] dark:border-[#27272A]">
+                  <article key={photo.id} className="group flex flex-col">
+                    <div className="relative aspect-[4/3] w-full rounded-2xl overflow-hidden bg-[#F2EFE9] dark:bg-[#1C1C20] border border-[#E7E5E0] dark:border-[#27272A]">
                       <button
                         type="button"
                         onClick={() => {
                           setLaunchSlideshow(false);
                           setSelectedPhotoId(photo.id);
                         }}
-                        className="w-full block text-left focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#1B4332]"
+                        className="w-full h-full block text-left focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#1B4332]"
                       >
                         <ResilientImage
                           src={photo.imageUrl}
                           alt={photo.caption || 'Wedding album moment'}
                           fallbackTitle={photo.caption}
-                          className="w-full h-auto block object-cover transition-transform duration-200 group-hover:scale-[1.02]"
+                          className="w-full h-full block object-cover transition-transform duration-200 group-hover:scale-[1.03]"
                         />
-                        <div className="absolute inset-0 bg-gradient-to-t from-black/65 via-black/10 to-transparent opacity-0 group-hover:opacity-100 transition-opacity duration-200 flex items-end justify-between p-4">
+                        <div className="absolute inset-0 bg-gradient-to-t from-black/65 via-black/10 to-transparent opacity-0 group-hover:opacity-100 transition-opacity duration-200 flex items-end justify-between p-3.5">
                           <span className="text-xs font-medium text-white">
                             Open &amp; Comment
                           </span>
-                          <span className="text-xs text-white/90 inline-flex items-center gap-3 tabular-nums">
+                          <span className="text-xs text-white/90 inline-flex items-center gap-2.5 tabular-nums">
                             <span className="inline-flex items-center gap-1">
                               <Heart className="w-3.5 h-3.5" aria-hidden="true" />
                               {photo.favoritesCount}
@@ -874,7 +1239,7 @@ export default function App() {
                         disabled={isToggling}
                         aria-pressed={isFavorited}
                         aria-label={isFavorited ? 'Remove favorite bookmark' : 'Bookmark as favorite'}
-                        className={`absolute top-3 right-3 z-10 w-10 h-10 rounded-full flex items-center justify-center transition-colors shadow-xs focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-white ${
+                        className={`absolute top-2.5 right-2.5 z-10 w-9 h-9 rounded-full flex items-center justify-center transition-colors shadow-xs focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-white ${
                           isFavorited
                             ? 'bg-white text-[#E11D48]'
                             : 'bg-black/55 text-white hover:bg-black/75'
@@ -887,9 +1252,9 @@ export default function App() {
                       </button>
                     </div>
 
-                    <div className="pt-3.5 space-y-1.5">
-                      <div className="flex items-center justify-between gap-3 text-xs text-[#52525B] dark:text-[#A1A1AA]">
-                        <div className="flex items-center gap-2 min-w-0">
+                    <div className="pt-3 space-y-1">
+                      <div className="flex items-center justify-between gap-2 text-xs text-[#52525B] dark:text-[#A1A1AA]">
+                        <div className="flex items-center gap-1.5 min-w-0">
                           <span className="font-medium text-[#18181B] dark:text-[#F4F4F5] shrink-0">
                             {CHAPTER_LABEL_MAP[photo.chapter]}
                           </span>
@@ -912,7 +1277,7 @@ export default function App() {
                             <span className="truncate">{photo.uploaderName}</span>
                           )}
                         </div>
-                        <div className="flex items-center gap-3 shrink-0 tabular-nums">
+                        <div className="flex items-center gap-2.5 shrink-0 tabular-nums">
                           <button
                             type="button"
                             onClick={() => void handleToggleFavorite(photo)}
@@ -941,6 +1306,16 @@ export default function App() {
                         {photo.caption || 'Shared wedding moment'}
                       </p>
 
+                      {photo.taggedNames && photo.taggedNames.length > 0 && (
+                        <p className="text-xs text-[#52525B] dark:text-[#A1A1AA] inline-flex items-center gap-1.5 pt-0.5 truncate">
+                          <Users
+                            className="w-3 h-3 text-[#1B4332] dark:text-[#74C69D] shrink-0"
+                            aria-hidden="true"
+                          />
+                          <span className="truncate">Featuring {photo.taggedNames.join(', ')}</span>
+                        </p>
+                      )}
+
                       {photo.status === 'removal_requested' && (
                         <p className="text-xs text-[#92400E] dark:text-[#FCD34D] inline-flex items-center gap-1.5 pt-0.5">
                           <Clock className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
@@ -953,6 +1328,400 @@ export default function App() {
               })}
             </div>
           )}
+        </section>
+
+        {/* Wedding Videos Row Grid (#videos) */}
+        <section
+          id="videos"
+          className="max-w-[1280px] mx-auto px-6 pt-12 pb-16 border-t border-[#E7E5E0] dark:border-[#27272A]"
+        >
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 mb-6">
+            <div>
+              <h2 className="font-serif text-2xl text-[#18181B] dark:text-[#F4F4F5] inline-flex items-center gap-2">
+                <Film
+                  className="w-5 h-5 text-[#1B4332] dark:text-[#74C69D]"
+                  aria-hidden="true"
+                />
+                Wedding Videos
+              </h2>
+              <p className="text-xs text-[#52525B] dark:text-[#A1A1AA] mt-0.5 tabular-nums">
+                {trimmedVideoSearch
+                  ? `${filteredVideos.length} of ${chapterVideos.length} clips matching`
+                  : `${filteredVideos.length} ${
+                      filteredVideos.length === 1 ? 'video clip' : 'video clips'
+                    } in view`}
+              </p>
+            </div>
+
+            <div className="flex items-center gap-2.5 w-full sm:w-auto">
+              <div className="relative flex-1 sm:w-64">
+                <Search
+                  className="w-3.5 h-3.5 text-[#71717A] dark:text-[#A1A1AA] absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none"
+                  aria-hidden="true"
+                />
+                <input
+                  type="text"
+                  value={videoSearchQuery}
+                  onChange={(e) => setVideoSearchQuery(e.target.value)}
+                  placeholder="Search name, tag, or caption..."
+                  aria-label="Search wedding videos by uploader, tagged guest, or caption"
+                  className="w-full pl-8 pr-8 py-2 text-xs rounded-lg bg-white dark:bg-[#141416] border border-[#E7E5E0] dark:border-[#27272A] text-[#18181B] dark:text-[#F4F4F5] placeholder:text-[#71717A] dark:placeholder:text-[#71717A] focus:outline-none focus:border-[#1B4332] dark:focus:border-[#74C69D] transition-colors"
+                />
+                {videoSearchQuery && (
+                  <button
+                    type="button"
+                    onClick={() => setVideoSearchQuery('')}
+                    aria-label="Clear video search"
+                    className="absolute right-2 top-1/2 -translate-y-1/2 p-1 rounded text-[#71717A] hover:text-[#18181B] dark:hover:text-[#F4F4F5] transition-colors"
+                  >
+                    <X className="w-3.5 h-3.5" aria-hidden="true" />
+                  </button>
+                )}
+              </div>
+              <button
+                type="button"
+                disabled={!user && signingIn}
+                onClick={() => (user ? openUploadModal('video') : void handleSignIn())}
+                className="px-3.5 py-2 text-xs font-medium rounded-lg bg-[#1B4332] dark:bg-[#2D6A4F] text-white hover:bg-[#143326] dark:hover:bg-[#245740] disabled:opacity-60 transition-colors inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
+              >
+                <Video className="w-3.5 h-3.5" aria-hidden="true" />
+                {user ? 'Upload Video' : signingIn ? 'Signing In...' : 'Sign In'}
+              </button>
+            </div>
+          </div>
+
+          {filteredVideos.length === 0 ? (
+            trimmedVideoSearch ? (
+              <div className="bg-white dark:bg-[#141416] border border-[#E7E5E0] dark:border-[#27272A] rounded-2xl p-10 text-center">
+                <p className="font-serif text-xl text-[#18181B] dark:text-[#F4F4F5] mb-1.5">
+                  No matching videos
+                </p>
+                <p className="text-xs text-[#52525B] dark:text-[#A1A1AA] leading-relaxed mb-5">
+                  No video clips matched “{videoSearchQuery.trim()}”.
+                </p>
+                <button
+                  type="button"
+                  onClick={() => setVideoSearchQuery('')}
+                  className="px-4 py-2 text-xs font-medium bg-white dark:bg-[#1C1C20] border border-[#E7E5E0] dark:border-[#27272A] text-[#18181B] dark:text-[#F4F4F5] rounded-lg hover:border-[#1B4332] dark:hover:border-[#74C69D] transition-colors"
+                >
+                  Clear Search
+                </button>
+              </div>
+            ) : (
+              <div className="bg-white dark:bg-[#141416] border border-[#E7E5E0] dark:border-[#27272A] rounded-2xl p-10 text-center">
+                <div className="w-11 h-11 rounded-full bg-[#F2EFE9] dark:bg-[#1C1C20] flex items-center justify-center mx-auto mb-3">
+                  <Film
+                    className="w-5 h-5 text-[#1B4332] dark:text-[#74C69D]"
+                    aria-hidden="true"
+                  />
+                </div>
+                <p className="font-serif text-xl text-[#18181B] dark:text-[#F4F4F5] mb-1.5">
+                  No wedding videos yet
+                </p>
+                <p className="text-xs text-[#52525B] dark:text-[#A1A1AA] leading-relaxed mb-5">
+                  Share toasts, vows, and first-dance clips (MP4, WebM, or MOV up to 50 MB).
+                </p>
+                <button
+                  type="button"
+                  disabled={!user && signingIn}
+                  onClick={() => (user ? openUploadModal('video') : void handleSignIn())}
+                  className="px-4 py-2 text-xs font-medium bg-[#1B4332] dark:bg-[#2D6A4F] text-white rounded-lg hover:bg-[#143326] dark:hover:bg-[#245740] disabled:opacity-60 transition-colors"
+                >
+                  {user ? 'Add First Video' : signingIn ? 'Signing In...' : 'Sign In to Upload'}
+                </button>
+              </div>
+            )
+          ) : (
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-6">
+              {filteredVideos.map((video) => {
+                const isFavorited = favoritedPhotoIds.has(video.id);
+                const isToggling = togglingFavoriteIds.has(video.id);
+                return (
+                  <article key={video.id} className="group flex flex-col">
+                    <div className="relative aspect-video w-full rounded-2xl overflow-hidden bg-black border border-[#E7E5E0] dark:border-[#27272A]">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setLaunchSlideshow(false);
+                          setSelectedPhotoId(video.id);
+                        }}
+                        className="w-full h-full block text-left focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#1B4332]"
+                      >
+                        <video
+                          src={video.imageUrl}
+                          poster={video.thumbnailUrl || undefined}
+                          preload="metadata"
+                          muted
+                          playsInline
+                          className="w-full h-full object-cover"
+                        />
+                        <div className="absolute inset-0 bg-black/25 group-hover:bg-black/40 transition-colors flex items-center justify-center">
+                          <span className="w-12 h-12 rounded-full bg-white/95 text-[#18181B] flex items-center justify-center shadow-md group-hover:scale-105 transition-transform">
+                            <Play className="w-5 h-5 fill-current ml-0.5" aria-hidden="true" />
+                          </span>
+                        </div>
+                        <span className="absolute bottom-2.5 left-2.5 px-2 py-0.5 rounded bg-black/75 text-white text-[11px] font-medium tabular-nums">
+                          {formatDuration(video.durationSeconds)}
+                        </span>
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() => void handleToggleFavorite(video)}
+                        disabled={isToggling}
+                        aria-pressed={isFavorited}
+                        aria-label={
+                          isFavorited ? 'Remove favorite bookmark' : 'Bookmark video as favorite'
+                        }
+                        className={`absolute top-2.5 right-2.5 z-10 w-9 h-9 rounded-full flex items-center justify-center transition-colors shadow-xs focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-white ${
+                          isFavorited
+                            ? 'bg-white text-[#E11D48]'
+                            : 'bg-black/60 text-white hover:bg-black/80'
+                        }`}
+                      >
+                        <Heart
+                          className={`w-4 h-4 ${isFavorited ? 'fill-current' : ''}`}
+                          aria-hidden="true"
+                        />
+                      </button>
+                    </div>
+
+                    <div className="pt-3 space-y-1">
+                      <div className="flex items-center justify-between gap-2 text-xs text-[#52525B] dark:text-[#A1A1AA]">
+                        <div className="flex items-center gap-1.5 min-w-0">
+                          <span className="font-medium text-[#18181B] dark:text-[#F4F4F5] shrink-0">
+                            {CHAPTER_LABEL_MAP[video.chapter]}
+                          </span>
+                          <span aria-hidden="true">·</span>
+                          {!video.isPreviewOnly ? (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setProfileTarget({
+                                  uid: video.uploaderUid,
+                                  name: video.uploaderName,
+                                  avatar: video.uploaderAvatar,
+                                })
+                              }
+                              className="truncate hover:text-[#18181B] dark:hover:text-[#F4F4F5] hover:underline underline-offset-2 text-left"
+                            >
+                              {video.uploaderName}
+                            </button>
+                          ) : (
+                            <span className="truncate">{video.uploaderName}</span>
+                          )}
+                        </div>
+                        <div className="flex items-center gap-2.5 shrink-0 tabular-nums">
+                          <button
+                            type="button"
+                            onClick={() => void handleToggleFavorite(video)}
+                            disabled={isToggling}
+                            aria-label={`${video.favoritesCount} likes — toggle favorite`}
+                            className={`inline-flex items-center gap-1 transition-colors ${
+                              isFavorited
+                                ? 'text-[#BE123C] dark:text-[#FDA4AF] font-medium'
+                                : 'text-[#52525B] dark:text-[#A1A1AA] hover:text-[#18181B] dark:hover:text-[#F4F4F5]'
+                            }`}
+                          >
+                            <Heart
+                              className={`w-3 h-3 ${isFavorited ? 'fill-[#E11D48] text-[#E11D48]' : ''}`}
+                              aria-hidden="true"
+                            />
+                            {video.favoritesCount}
+                          </button>
+                          <span className="inline-flex items-center gap-1">
+                            <MessageSquare className="w-3 h-3" aria-hidden="true" />
+                            {video.commentCount}
+                          </span>
+                        </div>
+                      </div>
+
+                      <p className="text-sm text-[#18181B] dark:text-[#F4F4F5] leading-snug line-clamp-2">
+                        {video.caption || 'Shared wedding video'}
+                      </p>
+
+                      {video.taggedNames && video.taggedNames.length > 0 && (
+                        <p className="text-xs text-[#52525B] dark:text-[#A1A1AA] inline-flex items-center gap-1.5 pt-0.5 truncate">
+                          <Users
+                            className="w-3 h-3 text-[#1B4332] dark:text-[#74C69D] shrink-0"
+                            aria-hidden="true"
+                          />
+                          <span className="truncate">Featuring {video.taggedNames.join(', ')}</span>
+                        </p>
+                      )}
+
+                      {video.status === 'removal_requested' && (
+                        <p className="text-xs text-[#92400E] dark:text-[#FCD34D] inline-flex items-center gap-1.5 pt-0.5">
+                          <Clock className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                          Removal pending host consent
+                        </p>
+                      )}
+                    </div>
+                  </article>
+                );
+              })}
+            </div>
+          )}
+        </section>
+
+        {/* Written Guestbook Wishes & Toasts (#wishes) */}
+        <section
+          id="wishes"
+          className="border-t border-[#E7E5E0] dark:border-[#27272A] bg-[#FAF9F6] dark:bg-[#0B0B0C] py-16"
+        >
+          <div className="max-w-[1280px] mx-auto px-6 grid grid-cols-1 lg:grid-cols-12 gap-10 items-start">
+            <div className="lg:col-span-5 space-y-5">
+              <div className="space-y-2.5">
+                <p className="text-xs font-medium text-[#52525B] dark:text-[#A1A1AA] inline-flex items-center gap-1.5">
+                  <Feather className="w-3.5 h-3.5 text-[#1B4332] dark:text-[#74C69D]" aria-hidden="true" />
+                  Written Guestbook
+                </p>
+                <h2 className="font-serif text-3xl text-[#18181B] dark:text-[#F4F4F5] text-balance">
+                  Leave a heartfelt wish or toast for {album.title}
+                </h2>
+                <p className="text-sm text-[#52525B] dark:text-[#A1A1AA] leading-relaxed">
+                  Share blessings, marriage advice, or a favorite memory from the celebration. Every note is preserved alongside the photographs in the printable Keepsake Guestbook.
+                </p>
+              </div>
+
+              {user ? (
+                <form
+                  onSubmit={(e) => void handleSubmitWish(e)}
+                  className="bg-white dark:bg-[#141416] border border-[#E7E5E0] dark:border-[#27272A] rounded-2xl p-5 space-y-4"
+                >
+                  <div>
+                    <label
+                      htmlFor="wish-relationship-input"
+                      className="block text-xs font-medium text-[#18181B] dark:text-[#F4F4F5] mb-1.5"
+                    >
+                      How you know the couple (optional)
+                    </label>
+                    <input
+                      id="wish-relationship-input"
+                      type="text"
+                      value={wishRelationship}
+                      onChange={(e) =>
+                        setWishRelationship(e.target.value.slice(0, FIELD_LIMITS.RELATIONSHIP_MAX))
+                      }
+                      placeholder="e.g. College Friends · Table 4"
+                      className="w-full h-10 rounded-lg border border-[#E7E5E0] dark:border-[#27272A] bg-[#FAF9F6] dark:bg-[#1C1C20] px-3 text-sm text-[#18181B] dark:text-[#F4F4F5] focus:outline-none focus:border-[#1B4332]"
+                    />
+                  </div>
+                  <div>
+                    <label
+                      htmlFor="wish-message-input"
+                      className="block text-xs font-medium text-[#18181B] dark:text-[#F4F4F5] mb-1.5"
+                    >
+                      Your Wedding Wish
+                    </label>
+                    <textarea
+                      id="wish-message-input"
+                      rows={3}
+                      required
+                      minLength={FIELD_LIMITS.WISH_MIN}
+                      value={wishMessage}
+                      onChange={(e) =>
+                        setWishMessage(e.target.value.slice(0, FIELD_LIMITS.WISH_MAX))
+                      }
+                      placeholder="Wishing you decades of Tuscan sunshine, late-night laughter, and effortless grace..."
+                      className="w-full rounded-lg border border-[#E7E5E0] dark:border-[#27272A] bg-[#FAF9F6] dark:bg-[#1C1C20] p-3 text-sm text-[#18181B] dark:text-[#F4F4F5] focus:outline-none focus:border-[#1B4332]"
+                    />
+                  </div>
+                  {wishError && (
+                    <p className="text-xs text-[#991B1B] dark:text-[#FCA5A5]">{wishError}</p>
+                  )}
+                  <div className="flex items-center justify-between gap-3">
+                    <span className="text-xs text-[#71717A] dark:text-[#A1A1AA] tabular-nums">
+                      {wishMessage.length}/{FIELD_LIMITS.WISH_MAX}
+                    </span>
+                    <button
+                      type="submit"
+                      disabled={submittingWish || wishMessage.trim().length < FIELD_LIMITS.WISH_MIN}
+                      className="px-4 py-2 text-xs font-medium bg-[#1B4332] dark:bg-[#2D6A4F] text-white rounded-lg hover:bg-[#143326] dark:hover:bg-[#245740] disabled:opacity-50 transition-colors"
+                    >
+                      {submittingWish ? 'Signing Guestbook...' : 'Sign Guestbook'}
+                    </button>
+                  </div>
+                </form>
+              ) : (
+                <div className="bg-white dark:bg-[#141416] border border-[#E7E5E0] dark:border-[#27272A] rounded-2xl p-6 space-y-4">
+                  <p className="text-sm text-[#52525B] dark:text-[#A1A1AA]">
+                    Sign in with Google to sign the wedding guestbook and view every guest’s written wishes in real time.
+                  </p>
+                  <button
+                    type="button"
+                    onClick={() => void handleSignIn()}
+                    disabled={signingIn}
+                    className="px-4 py-2.5 text-xs font-medium bg-[#1B4332] dark:bg-[#2D6A4F] text-white rounded-lg hover:bg-[#143326] dark:hover:bg-[#245740] disabled:opacity-60 transition-colors"
+                  >
+                    {signingIn ? 'Opening Google Sign-In...' : 'Sign In to Write a Wish'}
+                  </button>
+                </div>
+              )}
+            </div>
+
+            <div className="lg:col-span-7 space-y-4">
+              <div className="flex items-center justify-between">
+                <h3 className="text-xs font-semibold text-[#52525B] dark:text-[#A1A1AA] tabular-nums">
+                  {wishes.length} {wishes.length === 1 ? 'Wish' : 'Wishes'} Recorded
+                </h3>
+                <button
+                  type="button"
+                  onClick={() => setShowGuestbookModal(true)}
+                  className="text-xs font-medium text-[#1B4332] dark:text-[#74C69D] hover:underline"
+                >
+                  Open Printable Keepsake →
+                </button>
+              </div>
+
+              {wishes.length === 0 ? (
+                <div className="bg-white dark:bg-[#141416] border border-[#E7E5E0] dark:border-[#27272A] rounded-2xl p-8 text-center">
+                  <p className="font-serif text-xl text-[#18181B] dark:text-[#F4F4F5] mb-1.5">
+                    {user ? 'Be the first to sign the guestbook' : 'Guestbook wishes appear after sign-in'}
+                  </p>
+                  <p className="text-xs text-[#52525B] dark:text-[#A1A1AA]">
+                    Write a warm note for {album.title} to start the keepsake collection.
+                  </p>
+                </div>
+              ) : (
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                  {wishes.map((wish) => (
+                    <article
+                      key={wish.id}
+                      className="bg-white dark:bg-[#141416] border border-[#E7E5E0] dark:border-[#27272A] rounded-2xl p-5 flex flex-col justify-between gap-4"
+                    >
+                      <p className="font-serif text-lg text-[#18181B] dark:text-[#F4F4F5] leading-relaxed">
+                        “{wish.message}”
+                      </p>
+                      <div className="flex items-center justify-between gap-2 pt-3 border-t border-[#F2EFE9] dark:border-[#27272A] text-xs">
+                        <div className="min-w-0">
+                          <p className="font-medium text-[#18181B] dark:text-[#F4F4F5] truncate">
+                            {wish.authorName}
+                          </p>
+                          {wish.relationship && (
+                            <p className="text-[#52525B] dark:text-[#A1A1AA] truncate">
+                              {wish.relationship}
+                            </p>
+                          )}
+                        </div>
+                        {isAdmin && (
+                          <button
+                            type="button"
+                            onClick={() => void handleDeleteWish(wish.id)}
+                            disabled={deletingWishId === wish.id}
+                            aria-label="Remove guestbook wish"
+                            className="p-1.5 rounded-lg text-[#991B1B] dark:text-[#FCA5A5] hover:bg-[#FEF2F2] dark:hover:bg-[#450A0A]/40 disabled:opacity-50 shrink-0"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" aria-hidden="true" />
+                          </button>
+                        )}
+                      </div>
+                    </article>
+                  ))}
+                </div>
+              )}
+            </div>
+          </div>
         </section>
 
         {/* Guest Removal Consent Policy & Personal Request Tracker */}
@@ -1064,6 +1833,9 @@ export default function App() {
       <UploadModal
         open={showUploadModal}
         user={user}
+        initialMode={uploadInitialMode}
+        albumTitle={album.title}
+        albumSubtitle={album.subtitle}
         passcodeRequired={passcodeRequired}
         passcodeSha256={album.passcodeSha256}
         passcodeUnlocked={passcodeUnlocked}
@@ -1074,7 +1846,7 @@ export default function App() {
 
       <LightboxModal
         photo={selectedPhoto}
-        photos={filteredPhotos}
+        photos={selectedPhoto?.mediaType === 'video' ? filteredVideos : filteredPhotos}
         user={user}
         isAdmin={isAdmin}
         favoritedPhotoIds={favoritedPhotoIds}
@@ -1102,8 +1874,16 @@ export default function App() {
         open={showGuestbookModal}
         album={album}
         photos={allPhotos}
+        wishes={wishes}
         isSignedIn={Boolean(user)}
         onClose={() => setShowGuestbookModal(false)}
+      />
+
+      <ReceptionWallModal
+        open={showReceptionWall}
+        album={album}
+        photos={allPhotos}
+        onClose={() => setShowReceptionWall(false)}
       />
 
       <GuestProfileModal
@@ -1119,9 +1899,11 @@ export default function App() {
           setLaunchSlideshow(false);
           setSelectedPhotoId(p.id);
         }}
-        onOpenUpload={() => setShowUploadModal(true)}
+        onOpenUpload={() => openUploadModal('photo')}
         onClose={() => setProfileTarget(null)}
       />
+
+      <OfflineIndicator />
     </div>
   );
 }

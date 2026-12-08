@@ -20,6 +20,12 @@ export const FIELD_LIMITS = {
   NAME_MAX: 80,
   TITLE_MAX: 120,
   SUBTITLE_MAX: 200,
+  TAG_MAX: 50,
+  MAX_TAGS: 10,
+  WISH_MIN: 3,
+  WISH_MAX: 800,
+  RELATIONSHIP_MAX: 60,
+  ROLE_LABEL_MAX: 40,
 } as const;
 
 export const CHAPTER_OPTIONS: { id: WeddingChapter | 'all'; label: string }[] = [
@@ -39,6 +45,9 @@ export const CHAPTER_LABEL_MAP: Record<WeddingChapter, string> = {
   portraits: 'Portraits',
 };
 
+export type MediaType = 'photo' | 'video';
+export type MediaSortOption = 'newest' | 'most_favorited' | 'most_discussed';
+
 export interface PhotoRecord {
   id: string;
   albumId: string;
@@ -51,6 +60,10 @@ export interface PhotoRecord {
   width: number;
   height: number;
   isFeatured?: boolean;
+  mediaType?: MediaType;
+  durationSeconds?: number;
+  thumbnailUrl?: string;
+  taggedNames?: string[];
   status: PhotoStatus;
   commentCount: number;
   favoritesCount: number;
@@ -92,6 +105,36 @@ export interface AlbumRecord {
   passcodeEnabled: boolean;
   passcodeSha256: string;
   seededHighlights: boolean;
+}
+
+export interface GuestbookWishRecord {
+  id: string;
+  albumId: string;
+  authorUid: string;
+  authorName: string;
+  authorAvatar: string;
+  relationship: string;
+  message: string;
+  createdAtMs: number;
+}
+
+export interface AdminRoleRecord {
+  uid: string;
+  email: string;
+  roleLabel: string;
+  grantedBy: string;
+  createdAtMs: number;
+}
+
+export interface CohostInviteRecord {
+  id: string;
+  email: string;
+  roleLabel: string;
+  invitedByUid: string;
+  invitedByName: string;
+  status: 'pending' | 'accepted';
+  acceptedUid: string;
+  createdAtMs: number;
 }
 
 export const HERO_COVER_IMAGE = '/src/assets/images/hero_wedding_couple_1796663453587.jpg';
