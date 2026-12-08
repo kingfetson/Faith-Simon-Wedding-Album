@@ -1,0 +1,387 @@
+{
+  "entities": {
+    "Album": {
+      "title": "Album",
+      "description": "Wedding album metadata and one-time editorial seeding sentinel.",
+      "type": "object",
+      "properties": {
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120,
+          "description": "Couple and wedding album title."
+        },
+        "subtitle": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200,
+          "description": "Venue and wedding date subheading."
+        },
+        "coverImageUrl": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 512,
+          "description": "Hero cover photograph URL."
+        },
+        "passcodeEnabled": {
+          "type": "boolean",
+          "description": "Whether guests must enter the reception passcode before uploading."
+        },
+        "passcodeSha256": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 64,
+          "pattern": "^$|^[a-f0-9]{64}$",
+          "description": "SHA-256 hex digest of the wedding passcode."
+        },
+        "seededHighlights": {
+          "type": "boolean",
+          "description": "Whether initial official highlights have been published."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of last update."
+        }
+      },
+      "required": ["title", "subtitle", "seededHighlights", "updatedAt"]
+    },
+    "AdminRole": {
+      "title": "AdminRole",
+      "description": "Authorized wedding host or administrator record.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Firebase Auth UID of the admin."
+        },
+        "email": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 254,
+          "description": "Admin email address."
+        },
+        "grantedBy": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "UID of admin who granted the role."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when admin access was granted."
+        }
+      },
+      "required": ["uid", "email", "grantedBy", "createdAt"]
+    },
+    "Photo": {
+      "title": "Photo",
+      "description": "Captured wedding moment uploaded by a guest or host.",
+      "type": "object",
+      "properties": {
+        "albumId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64,
+          "pattern": "^elena-marcus-2026$",
+          "description": "Album identifier."
+        },
+        "imageUrl": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 512,
+          "description": "Relative URL path to the stored photograph."
+        },
+        "caption": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 400,
+          "description": "Guest story or moment caption."
+        },
+        "chapter": {
+          "type": "string",
+          "enum": ["ceremony", "cocktail", "dinner", "dancing", "portraits"],
+          "maxLength": 32,
+          "description": "Wedding timeline chapter."
+        },
+        "uploaderUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Firebase Auth UID of the uploader."
+        },
+        "uploaderName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80,
+          "description": "Display name of the uploader."
+        },
+        "uploaderAvatar": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 512,
+          "description": "Optional avatar URL of the uploader."
+        },
+        "width": {
+          "type": "integer",
+          "description": "Natural pixel width of the photograph."
+        },
+        "height": {
+          "type": "integer",
+          "description": "Natural pixel height of the photograph."
+        },
+        "isFeatured": {
+          "type": "boolean",
+          "description": "Whether the hosts pinned this photo to Couple's Picks."
+        },
+        "status": {
+          "type": "string",
+          "enum": ["active", "removal_requested"],
+          "maxLength": 32,
+          "description": "Moderation lifecycle state."
+        },
+        "commentCount": {
+          "type": "integer",
+          "description": "Total number of guest comments on this photo."
+        },
+        "favoritesCount": {
+          "type": "integer",
+          "description": "Total number of guest favorite bookmarks on this photo."
+        },
+        "lastCommentId": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 128,
+          "pattern": "^$|^[a-zA-Z0-9_\\-]+$",
+          "description": "Most recent comment document ID for atomic counter validation."
+        },
+        "activeRemovalRequestId": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 128,
+          "pattern": "^$|^[a-zA-Z0-9_\\-]+$",
+          "description": "Active removal request ID when status is removal_requested."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of upload."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of last modification."
+        }
+      },
+      "required": [
+        "albumId",
+        "imageUrl",
+        "caption",
+        "chapter",
+        "uploaderUid",
+        "uploaderName",
+        "uploaderAvatar",
+        "width",
+        "height",
+        "status",
+        "commentCount",
+        "favoritesCount",
+        "lastCommentId",
+        "activeRemovalRequestId",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "Comment": {
+      "title": "Comment",
+      "description": "Real-time guest note on a wedding moment.",
+      "type": "object",
+      "properties": {
+        "photoId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Parent photo document ID."
+        },
+        "authorUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Firebase Auth UID of comment author."
+        },
+        "authorName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80,
+          "description": "Display name of comment author."
+        },
+        "authorAvatar": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 512,
+          "description": "Optional avatar URL of comment author."
+        },
+        "body": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 500,
+          "description": "Comment message text."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of comment creation."
+        }
+      },
+      "required": ["photoId", "authorUid", "authorName", "authorAvatar", "body", "createdAt"]
+    },
+    "Favorite": {
+      "title": "Favorite",
+      "description": "Guest bookmark on a wedding photograph.",
+      "type": "object",
+      "properties": {
+        "photoId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Target photo document ID."
+        },
+        "userUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Firebase Auth UID of the guest."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of favorite creation."
+        }
+      },
+      "required": ["photoId", "userUid", "createdAt"]
+    },
+    "RemovalRequest": {
+      "title": "RemovalRequest",
+      "description": "Guest request asking wedding hosts for consent to remove a photo.",
+      "type": "object",
+      "properties": {
+        "photoId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Target photo document ID."
+        },
+        "photoCaption": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 400,
+          "description": "Snapshot of the photo caption for admin review."
+        },
+        "photoImageUrl": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 512,
+          "description": "Snapshot of the photo URL for admin review."
+        },
+        "requestedByUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Firebase Auth UID of the requester."
+        },
+        "requestedByName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80,
+          "description": "Display name of the requester."
+        },
+        "reason": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 400,
+          "description": "Explanation for why removal consent is requested."
+        },
+        "status": {
+          "type": "string",
+          "enum": ["pending", "approved", "declined"],
+          "maxLength": 24,
+          "description": "Consent decision state."
+        },
+        "adminNote": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 300,
+          "description": "Optional note from the wedding host when resolving."
+        },
+        "resolvedByUid": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 128,
+          "pattern": "^$|^[a-zA-Z0-9_\\-]+$",
+          "description": "UID of admin who approved or declined the request."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of request submission."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of last state change."
+        }
+      },
+      "required": [
+        "photoId",
+        "photoCaption",
+        "photoImageUrl",
+        "requestedByUid",
+        "requestedByName",
+        "reason",
+        "status",
+        "adminNote",
+        "resolvedByUid",
+        "createdAt",
+        "updatedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/albums/{albumId}": {
+      "schema": { "$ref": "#/entities/Album" },
+      "description": "Wedding album metadata and one-time highlight seeding sentinel."
+    },
+    "/admins/{adminUid}": {
+      "schema": { "$ref": "#/entities/AdminRole" },
+      "description": "Additional wedding hosts with consent/removal authority."
+    },
+    "/photos/{photoId}": {
+      "schema": { "$ref": "#/entities/Photo" },
+      "description": "Shared wedding album photographs."
+    },
+    "/photos/{photoId}/comments/{commentId}": {
+      "schema": { "$ref": "#/entities/Comment" },
+      "description": "Real-time guest comments on a photograph."
+    },
+    "/favorites/{favoriteId}": {
+      "schema": { "$ref": "#/entities/Favorite" },
+      "description": "Guest photo favorite bookmarks keyed by {userUid}_{photoId}."
+    },
+    "/removalRequests/{requestId}": {
+      "schema": { "$ref": "#/entities/RemovalRequest" },
+      "description": "Removal consent queue requiring host approval before a photo can be removed."
+    }
+  }
+}

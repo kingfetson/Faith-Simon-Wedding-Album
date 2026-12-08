@@ -1,0 +1,6 @@
+{
+  "name": "Elena & Marcus · Wedding Album",
+  "description": "Real-time collaborative wedding photography album where guests upload, view, and comment on captured moments, with host consent required for photo removal.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

@@ -1,0 +1,555 @@
+import { useEffect, useState } from 'react';
+import type { User } from 'firebase/auth';
+import {
+  Check,
+  KeyRound,
+  Printer,
+  QrCode,
+  Settings,
+  ShieldCheck,
+  X,
+} from 'lucide-react';
+import QRCode from 'qrcode';
+import {
+  approveRemovalRequest,
+  declineRemovalRequest,
+  updateAlbumSettings,
+} from '../services/albumService';
+import {
+  FIELD_LIMITS,
+  HERO_COVER_IMAGE,
+  type AlbumRecord,
+  type PhotoRecord,
+  type RemovalRequestRecord,
+} from '../types/album';
+import { ResilientImage } from './ResilientImage';
+
+interface HostConsoleModalProps {
+  open: boolean;
+  adminUser: User | null;
+  album: AlbumRecord;
+  photos: PhotoRecord[];
+  requests: RemovalRequestRecord[];
+  onClose: () => void;
+}
+
+export function HostConsoleModal({
+  open,
+  adminUser,
+  album,
+  photos,
+  requests,
+  onClose,
+}: HostConsoleModalProps) {
+  const [activeTab, setActiveTab] = useState<'consent' | 'settings' | 'qr'>('consent');
+  const [notes, setNotes] = useState<Record<string, string>>({});
+  const [busyId, setBusyId] = useState<string | null>(null);
+  const [error, setError] = useState('');
+
+  // Settings form state
+  const [title, setTitle] = useState(album.title);
+  const [subtitle, setSubtitle] = useState(album.subtitle);
+  const [coverImageUrl, setCoverImageUrl] = useState(album.coverImageUrl || HERO_COVER_IMAGE);
+  const [passcodeEnabled, setPasscodeEnabled] = useState(album.passcodeEnabled);
+  const [passcodePlaintext, setPasscodePlaintext] = useState('');
+  const [savingSettings, setSavingSettings] = useState(false);
+  const [settingsSaved, setSettingsSaved] = useState(false);
+
+  // Printable QR Code Data URL
+  const [qrDataUrl, setQrDataUrl] = useState('');
+
+  useEffect(() => {
+    if (!open) return;
+    setTitle(album.title);
+    setSubtitle(album.subtitle);
+    setCoverImageUrl(album.coverImageUrl || HERO_COVER_IMAGE);
+    setPasscodeEnabled(album.passcodeEnabled);
+    setPasscodePlaintext('');
+    setSettingsSaved(false);
+    setError('');
+  }, [open, album]);
+
+  useEffect(() => {
+    if (!open) return;
+    const shareUrl = window.location.origin;
+    QRCode.toDataURL(shareUrl, {
+      width: 440,
+      margin: 2,
+      color: { dark: '#18181B', light: '#FFFFFF' },
+    })
+      .then((url) => setQrDataUrl(url))
+      .catch(() => setQrDataUrl(''));
+  }, [open]);
+
+  useEffect(() => {
+    if (!open) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') onClose();
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [open, onClose]);
+
+  if (!open || !adminUser) return null;
+
+  const pending = requests.filter((r) => r.status === 'pending');
+  const resolved = requests.filter((r) => r.status !== 'pending');
+
+  const handleApprove = async (req: RemovalRequestRecord) => {
+    if (busyId) return;
+    setBusyId(req.id);
+    setError('');
+    try {
+      await approveRemovalRequest({
+        adminUser,
+        request: req,
+        adminNote: notes[req.id] || 'Removal consented by wedding host',
+      });
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to approve removal.');
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const handleDecline = async (req: RemovalRequestRecord) => {
+    if (busyId) return;
+    setBusyId(req.id);
+    setError('');
+    try {
+      await declineRemovalRequest({
+        adminUser,
+        request: req,
+        adminNote: notes[req.id] || 'Kept in wedding album',
+      });
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Could not decline request.');
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const handleSaveSettings = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (savingSettings) return;
+    setSavingSettings(true);
+    setSettingsSaved(false);
+    setError('');
+    try {
+      await updateAlbumSettings({
+        title,
+        subtitle,
+        coverImageUrl,
+        passcodeEnabled,
+        passcodePlaintext,
+        existingPasscodeSha256: album.passcodeSha256,
+        seededHighlights: album.seededHighlights,
+      });
+      setPasscodePlaintext('');
+      setSettingsSaved(true);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Could not save album settings.');
+    } finally {
+      setSavingSettings(false);
+    }
+  };
+
+  const coverChoices = [
+    { id: 'default-hero', url: HERO_COVER_IMAGE, label: 'Default Courtyard Portrait' },
+    ...photos.slice(0, 8).map((p) => ({
+      id: p.id,
+      url: p.imageUrl,
+      label: p.caption ? p.caption.slice(0, 42) : p.chapter,
+    })),
+  ];
+
+  return (
+    <div
+      className="fixed inset-0 z-50 bg-black/60 backdrop-blur-xs flex items-center justify-center p-4 print:bg-white print:p-0 print:static"
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="host-console-title"
+    >
+      <div className="bg-white dark:bg-[#141416] border border-[#E7E5E0] dark:border-[#27272A] rounded-2xl max-w-4xl w-full max-h-[88vh] flex flex-col overflow-hidden shadow-2xl print:max-h-none print:shadow-none print:border-0">
+        <div className="flex items-center justify-between px-6 py-5 border-b border-[#E7E5E0] dark:border-[#27272A] print:hidden">
+          <div>
+            <h2
+              id="host-console-title"
+              className="font-serif text-2xl text-[#18181B] dark:text-[#F4F4F5] flex items-center gap-2.5"
+            >
+              <ShieldCheck className="w-5 h-5 text-[#1B4332] dark:text-[#74C69D]" aria-hidden="true" />
+              Host Console
+            </h2>
+            <p className="text-xs text-[#52525B] dark:text-[#A1A1AA] mt-0.5">
+              Manage removal consent, customize album details, and print reception QR cards
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={onClose}
+            aria-label="Close host console"
+            className="w-10 h-10 rounded-lg text-[#52525B] dark:text-[#A1A1AA] hover:text-[#18181B] dark:hover:text-[#F4F4F5] hover:bg-[#F5F3EE] dark:hover:bg-[#1C1C20] flex items-center justify-center transition-colors"
+          >
+            <X className="w-5 h-5" />
+          </button>
+        </div>
+
+        {/* Console Tabs */}
+        <div className="px-6 py-3 border-b border-[#E7E5E0] dark:border-[#27272A] bg-[#FAF9F6] dark:bg-[#0B0B0C] print:hidden">
+          <div className="inline-flex flex-wrap gap-1.5 bg-[#F2EFE9] dark:bg-[#1C1C20] p-1 rounded-xl" role="tablist">
+            <button
+              type="button"
+              role="tab"
+              aria-selected={activeTab === 'consent'}
+              onClick={() => setActiveTab('consent')}
+              className={`px-3.5 py-2 text-xs font-medium rounded-lg transition-colors inline-flex items-center gap-1.5 whitespace-nowrap tabular-nums ${
+                activeTab === 'consent'
+                  ? 'bg-white dark:bg-[#141416] text-[#18181B] dark:text-[#F4F4F5] shadow-xs'
+                  : 'text-[#52525B] dark:text-[#A1A1AA] hover:text-[#18181B] dark:hover:text-[#F4F4F5]'
+              }`}
+            >
+              <ShieldCheck className="w-3.5 h-3.5" aria-hidden="true" />
+              Removal Consent ({pending.length})
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={activeTab === 'settings'}
+              onClick={() => setActiveTab('settings')}
+              className={`px-3.5 py-2 text-xs font-medium rounded-lg transition-colors inline-flex items-center gap-1.5 whitespace-nowrap ${
+                activeTab === 'settings'
+                  ? 'bg-white dark:bg-[#141416] text-[#18181B] dark:text-[#F4F4F5] shadow-xs'
+                  : 'text-[#52525B] dark:text-[#A1A1AA] hover:text-[#18181B] dark:hover:text-[#F4F4F5]'
+              }`}
+            >
+              <Settings className="w-3.5 h-3.5" aria-hidden="true" />
+              Album &amp; Passcode
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={activeTab === 'qr'}
+              onClick={() => setActiveTab('qr')}
+              className={`px-3.5 py-2 text-xs font-medium rounded-lg transition-colors inline-flex items-center gap-1.5 whitespace-nowrap ${
+                activeTab === 'qr'
+                  ? 'bg-white dark:bg-[#141416] text-[#18181B] dark:text-[#F4F4F5] shadow-xs'
+                  : 'text-[#52525B] dark:text-[#A1A1AA] hover:text-[#18181B] dark:hover:text-[#F4F4F5]'
+              }`}
+            >
+              <QrCode className="w-3.5 h-3.5" aria-hidden="true" />
+              Table QR Card
+            </button>
+          </div>
+        </div>
+
+        <div className="flex-1 overflow-y-auto p-6 space-y-6">
+          {error && (
+            <p className="text-xs text-[#991B1B] dark:text-[#FCA5A5] bg-[#FEF2F2] dark:bg-[#450A0A]/40 border border-[#FECACA] dark:border-[#7F1D1D] rounded-lg px-4 py-3 print:hidden">
+              {error}
+            </p>
+          )}
+
+          {activeTab === 'consent' && (
+            <div className="space-y-8">
+              <section>
+                <h3 className="text-xs font-semibold text-[#18181B] dark:text-[#F4F4F5] mb-4">
+                  Pending Requests ({pending.length})
+                </h3>
+                {pending.length === 0 ? (
+                  <div className="bg-[#FAF9F6] dark:bg-[#1C1C20] border border-[#E7E5E0] dark:border-[#27272A] rounded-xl p-6 text-sm text-[#52525B] dark:text-[#A1A1AA]">
+                    No pending removal requests right now. All shared moments remain protected in the album.
+                  </div>
+                ) : (
+                  <div className="space-y-4">
+                    {pending.map((req) => (
+                      <div
+                        key={req.id}
+                        className="bg-[#FAF9F6] dark:bg-[#1C1C20] border border-[#E7E5E0] dark:border-[#27272A] rounded-xl p-4 flex flex-col sm:flex-row gap-4"
+                      >
+                        <div className="w-full sm:w-28 h-28 rounded-lg overflow-hidden bg-[#18181B] shrink-0">
+                          <ResilientImage
+                            src={req.photoImageUrl}
+                            alt={req.photoCaption || 'Requested photo'}
+                            className="w-full h-full object-cover"
+                          />
+                        </div>
+                        <div className="flex-1 min-w-0 space-y-2.5">
+                          <div className="flex flex-wrap items-center gap-2 text-xs text-[#52525B] dark:text-[#A1A1AA]">
+                            <span className="font-medium text-[#18181B] dark:text-[#F4F4F5]">
+                              {req.requestedByName}
+                            </span>
+                            <span aria-hidden="true">·</span>
+                            <span>Pending Host Consent</span>
+                          </div>
+                          <p className="text-sm text-[#18181B] dark:text-[#F4F4F5]">
+                            Reason: “{req.reason}”
+                          </p>
+                          {req.photoCaption && (
+                            <p className="text-xs text-[#71717A] dark:text-[#A1A1AA] truncate">
+                              Photo caption: {req.photoCaption}
+                            </p>
+                          )}
+                          <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2 pt-1">
+                            <input
+                              type="text"
+                              value={notes[req.id] || ''}
+                              onChange={(e) =>
+                                setNotes((prev) => ({
+                                  ...prev,
+                                  [req.id]: e.target.value.slice(0, FIELD_LIMITS.ADMIN_NOTE_MAX),
+                                }))
+                              }
+                              placeholder="Optional note for guest..."
+                              className="flex-1 h-9 rounded-lg border border-[#E7E5E0] dark:border-[#27272A] bg-white dark:bg-[#141416] px-3 text-xs text-[#18181B] dark:text-[#F4F4F5] focus:outline-none focus:border-[#1B4332]"
+                            />
+                            <div className="flex items-center gap-2 shrink-0">
+                              <button
+                                type="button"
+                                onClick={() => handleApprove(req)}
+                                disabled={busyId === req.id}
+                                className="h-9 px-3.5 text-xs font-medium bg-[#991B1B] text-white rounded-lg hover:bg-[#7F1D1D] disabled:opacity-50 inline-flex items-center gap-1.5 whitespace-nowrap"
+                              >
+                                <Check className="w-3.5 h-3.5" aria-hidden="true" />
+                                Consent & Remove
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => handleDecline(req)}
+                                disabled={busyId === req.id}
+                                className="h-9 px-3.5 text-xs font-medium bg-white dark:bg-[#141416] border border-[#E7E5E0] dark:border-[#27272A] text-[#18181B] dark:text-[#F4F4F5] rounded-lg hover:bg-[#F5F3EE] dark:hover:bg-[#27272A] disabled:opacity-50 whitespace-nowrap"
+                              >
+                                Decline
+                              </button>
+                            </div>
+                          </div>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </section>
+
+              {resolved.length > 0 && (
+                <section className="pt-4 border-t border-[#E7E5E0] dark:border-[#27272A]">
+                  <h3 className="text-xs font-semibold text-[#52525B] dark:text-[#A1A1AA] mb-3">
+                    Recent Decisions ({resolved.length})
+                  </h3>
+                  <ul className="divide-y divide-[#F2EFE9] dark:divide-[#27272A]">
+                    {resolved.slice(0, 10).map((req) => (
+                      <li key={req.id} className="py-3 flex items-center justify-between gap-4 text-xs">
+                        <div className="min-w-0">
+                          <span className="font-medium text-[#18181B] dark:text-[#F4F4F5]">
+                            {req.requestedByName}
+                          </span>
+                          <span aria-hidden="true" className="mx-1.5 text-[#A1A1AA]">·</span>
+                          <span className="text-[#52525B] dark:text-[#A1A1AA]">{req.reason}</span>
+                        </div>
+                        <span
+                          className={`font-medium shrink-0 ${
+                            req.status === 'approved'
+                              ? 'text-[#991B1B] dark:text-[#FCA5A5]'
+                              : 'text-[#1B4332] dark:text-[#74C69D]'
+                          }`}
+                        >
+                          {req.status === 'approved' ? 'Removed with Consent' : 'Declined · Kept'}
+                        </span>
+                      </li>
+                    ))}
+                  </ul>
+                </section>
+              )}
+            </div>
+          )}
+
+          {activeTab === 'settings' && (
+            <form onSubmit={handleSaveSettings} className="space-y-6 max-w-2xl">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                <div>
+                  <label
+                    htmlFor="album-title-input"
+                    className="block text-xs font-medium text-[#18181B] dark:text-[#F4F4F5] mb-2"
+                  >
+                    Couple / Album Title
+                  </label>
+                  <input
+                    id="album-title-input"
+                    type="text"
+                    required
+                    value={title}
+                    onChange={(e) => setTitle(e.target.value.slice(0, FIELD_LIMITS.TITLE_MAX))}
+                    className="w-full h-10 rounded-lg border border-[#E7E5E0] dark:border-[#27272A] bg-[#FAF9F6] dark:bg-[#1C1C20] px-3 text-sm text-[#18181B] dark:text-[#F4F4F5] focus:outline-none focus:border-[#1B4332]"
+                  />
+                </div>
+                <div>
+                  <label
+                    htmlFor="album-subtitle-input"
+                    className="block text-xs font-medium text-[#18181B] dark:text-[#F4F4F5] mb-2"
+                  >
+                    Venue &amp; Date Subtitle
+                  </label>
+                  <input
+                    id="album-subtitle-input"
+                    type="text"
+                    required
+                    value={subtitle}
+                    onChange={(e) => setSubtitle(e.target.value.slice(0, FIELD_LIMITS.SUBTITLE_MAX))}
+                    className="w-full h-10 rounded-lg border border-[#E7E5E0] dark:border-[#27272A] bg-[#FAF9F6] dark:bg-[#1C1C20] px-3 text-sm text-[#18181B] dark:text-[#F4F4F5] focus:outline-none focus:border-[#1B4332]"
+                  />
+                </div>
+              </div>
+
+              <div>
+                <p className="text-xs font-medium text-[#18181B] dark:text-[#F4F4F5] mb-2">
+                  Hero Cover Portrait
+                </p>
+                <div className="grid grid-cols-3 sm:grid-cols-5 gap-2.5">
+                  {coverChoices.map((choice) => (
+                    <button
+                      key={choice.id}
+                      type="button"
+                      onClick={() => setCoverImageUrl(choice.url)}
+                      className={`relative aspect-[4/3] rounded-lg overflow-hidden border-2 transition-colors ${
+                        coverImageUrl === choice.url
+                          ? 'border-[#1B4332] dark:border-[#74C69D]'
+                          : 'border-transparent opacity-75 hover:opacity-100'
+                      }`}
+                    >
+                      <ResilientImage
+                        src={choice.url}
+                        alt={choice.label}
+                        className="w-full h-full object-cover"
+                      />
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <div className="bg-[#FAF9F6] dark:bg-[#1C1C20] border border-[#E7E5E0] dark:border-[#27272A] rounded-xl p-4 space-y-4">
+                <div className="flex items-center justify-between gap-4">
+                  <div className="flex items-center gap-2.5">
+                    <KeyRound className="w-4 h-4 text-[#1B4332] dark:text-[#74C69D]" aria-hidden="true" />
+                    <div>
+                      <p className="text-sm font-medium text-[#18181B] dark:text-[#F4F4F5]">
+                        Event Upload Passcode
+                      </p>
+                      <p className="text-xs text-[#52525B] dark:text-[#A1A1AA]">
+                        Require guests to enter a shared wedding passcode before uploading photos
+                      </p>
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-checked={passcodeEnabled}
+                    onClick={() => setPasscodeEnabled((p) => !p)}
+                    className={`px-3 py-1.5 text-xs font-medium rounded-lg transition-colors whitespace-nowrap shrink-0 ${
+                      passcodeEnabled
+                        ? 'bg-[#1B4332] dark:bg-[#2D6A4F] text-white'
+                        : 'bg-white dark:bg-[#141416] border border-[#E7E5E0] dark:border-[#27272A] text-[#52525B] dark:text-[#A1A1AA]'
+                    }`}
+                  >
+                    {passcodeEnabled ? 'Enabled' : 'Disabled'}
+                  </button>
+                </div>
+
+                {passcodeEnabled && (
+                  <div>
+                    <label
+                      htmlFor="host-passcode-input"
+                      className="block text-xs font-medium text-[#18181B] dark:text-[#F4F4F5] mb-1.5"
+                    >
+                      {album.passcodeSha256
+                        ? 'Set New Passcode (leave blank to keep current)'
+                        : 'Set Reception Passcode'}
+                    </label>
+                    <input
+                      id="host-passcode-input"
+                      type="text"
+                      value={passcodePlaintext}
+                      onChange={(e) => setPasscodePlaintext(e.target.value.slice(0, 40))}
+                      placeholder="e.g. CORTONA26"
+                      className="w-full sm:w-72 h-9 rounded-lg border border-[#E7E5E0] dark:border-[#27272A] bg-white dark:bg-[#141416] px-3 text-sm text-[#18181B] dark:text-[#F4F4F5] focus:outline-none focus:border-[#1B4332]"
+                    />
+                  </div>
+                )}
+              </div>
+
+              <div className="flex items-center gap-4">
+                <button
+                  type="submit"
+                  disabled={savingSettings}
+                  className="px-5 py-2.5 text-sm font-medium bg-[#1B4332] dark:bg-[#2D6A4F] text-white rounded-lg hover:bg-[#143326] dark:hover:bg-[#245740] disabled:opacity-50 transition-colors"
+                >
+                  {savingSettings ? 'Saving...' : 'Save Album Settings'}
+                </button>
+                {settingsSaved && (
+                  <span className="text-xs font-medium text-[#1B4332] dark:text-[#74C69D] inline-flex items-center gap-1">
+                    <Check className="w-4 h-4" aria-hidden="true" />
+                    Settings updated live
+                  </span>
+                )}
+              </div>
+            </form>
+          )}
+
+          {activeTab === 'qr' && (
+            <div className="space-y-6">
+              <div className="flex flex-wrap items-center justify-between gap-4 print:hidden">
+                <p className="text-sm text-[#52525B] dark:text-[#A1A1AA]">
+                  Print this card for dinner tables so guests can scan and upload candid shots in seconds.
+                </p>
+                <button
+                  type="button"
+                  onClick={() => window.print()}
+                  className="px-4 py-2 text-xs font-medium bg-[#1B4332] dark:bg-[#2D6A4F] text-white rounded-lg hover:bg-[#143326] dark:hover:bg-[#245740] inline-flex items-center gap-2 whitespace-nowrap shrink-0"
+                >
+                  <Printer className="w-4 h-4" aria-hidden="true" />
+                  Print Table Card
+                </button>
+              </div>
+
+              {/* Printable Card Frame */}
+              <div className="max-w-md mx-auto bg-[#FAF9F6] text-[#18181B] border border-[#D6D3CD] rounded-2xl p-10 text-center space-y-6 print:border-2 print:border-[#18181B]">
+                <div className="space-y-2">
+                  <p className="text-xs font-medium tracking-wide text-[#52525B]">
+                    {subtitle}
+                  </p>
+                  <h3 className="font-serif text-4xl text-[#18181B]">
+                    {title}
+                  </h3>
+                </div>
+
+                <div className="w-52 h-52 mx-auto bg-white p-3 rounded-xl border border-[#E7E5E0] flex items-center justify-center">
+                  {qrDataUrl ? (
+                    <img
+                      src={qrDataUrl}
+                      alt="Wedding album QR code"
+                      className="w-full h-full object-contain"
+                    />
+                  ) : (
+                    <QrCode className="w-16 h-16 text-[#18181B]" />
+                  )}
+                </div>
+
+                <div className="space-y-1.5">
+                  <p className="font-serif text-xl text-[#18181B]">
+                    Capture &amp; Share Your Moments
+                  </p>
+                  <p className="text-xs text-[#52525B] leading-relaxed">
+                    Point your phone camera at the QR code to browse the live wedding album,
+                    leave guestbook notes, and upload your favorite photographs.
+                  </p>
+                  {passcodeEnabled && (
+                    <p className="text-xs font-medium text-[#1B4332] pt-2">
+                      Event upload passcode protection is enabled
+                    </p>
+                  )}
+                </div>
+              </div>
+            </div>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}

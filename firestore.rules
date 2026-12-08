@@ -1,0 +1,348 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global Safety Net: Default-deny catch-all
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // --- Global Helpers ---
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isAdmin() {
+      return isVerifiedUser() && (
+        request.auth.token.email == 'jubileefestus@gmail.com' ||
+        exists(/databases/$(database)/documents/admins/$(request.auth.uid))
+      );
+    }
+
+    // --- Validation Blueprints ---
+    function isValidAlbum(data) {
+      return data.keys().hasAll(['title', 'subtitle', 'seededHighlights', 'updatedAt']) &&
+        data.keys().hasOnly(['title', 'subtitle', 'coverImageUrl', 'passcodeEnabled', 'passcodeSha256', 'seededHighlights', 'updatedAt']) &&
+        data.title is string && data.title.size() >= 1 && data.title.size() <= 120 &&
+        data.subtitle is string && data.subtitle.size() >= 1 && data.subtitle.size() <= 200 &&
+        (!('coverImageUrl' in data) || (data.coverImageUrl is string && data.coverImageUrl.size() <= 512)) &&
+        (!('passcodeEnabled' in data) || data.passcodeEnabled is bool) &&
+        (!('passcodeSha256' in data) || (data.passcodeSha256 is string && data.passcodeSha256.size() <= 64 && data.passcodeSha256.matches('^$|^[a-f0-9]{64}$'))) &&
+        data.seededHighlights is bool &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidAdmin(data) {
+      return data.keys().hasAll(['uid', 'email', 'grantedBy', 'createdAt']) &&
+        data.keys().hasOnly(['uid', 'email', 'grantedBy', 'createdAt']) &&
+        isValidId(data.uid) &&
+        data.email is string && data.email.size() >= 3 && data.email.size() <= 254 &&
+        isValidId(data.grantedBy) &&
+        data.createdAt is timestamp;
+    }
+
+    function isValidPhoto(data) {
+      return data.keys().hasAll([
+          'albumId', 'imageUrl', 'caption', 'chapter', 'uploaderUid',
+          'uploaderName', 'uploaderAvatar', 'width', 'height', 'status',
+          'commentCount', 'lastCommentId', 'activeRemovalRequestId',
+          'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'albumId', 'imageUrl', 'caption', 'chapter', 'uploaderUid',
+          'uploaderName', 'uploaderAvatar', 'width', 'height', 'isFeatured', 'status',
+          'commentCount', 'favoritesCount', 'lastCommentId', 'activeRemovalRequestId',
+          'createdAt', 'updatedAt'
+        ]) &&
+        data.albumId is string && data.albumId == 'elena-marcus-2026' &&
+        data.imageUrl is string && data.imageUrl.size() >= 1 && data.imageUrl.size() <= 512 &&
+        data.caption is string && data.caption.size() <= 400 &&
+        data.chapter is string && data.chapter in ['ceremony', 'cocktail', 'dinner', 'dancing', 'portraits'] &&
+        isValidId(data.uploaderUid) &&
+        data.uploaderName is string && data.uploaderName.size() >= 1 && data.uploaderName.size() <= 80 &&
+        data.uploaderAvatar is string && data.uploaderAvatar.size() <= 512 &&
+        data.width is int && data.width > 0 && data.width <= 20000 &&
+        data.height is int && data.height > 0 && data.height <= 20000 &&
+        (!('isFeatured' in data) || data.isFeatured is bool) &&
+        data.status is string && data.status in ['active', 'removal_requested'] &&
+        data.commentCount is int && data.commentCount >= 0 &&
+        (!('favoritesCount' in data) || (data.favoritesCount is int && data.favoritesCount >= 0)) &&
+        data.lastCommentId is string && data.lastCommentId.size() <= 128 &&
+        (data.lastCommentId == '' || isValidId(data.lastCommentId)) &&
+        data.activeRemovalRequestId is string && data.activeRemovalRequestId.size() <= 128 &&
+        (data.activeRemovalRequestId == '' || isValidId(data.activeRemovalRequestId)) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidComment(data) {
+      return data.keys().hasAll(['photoId', 'authorUid', 'authorName', 'authorAvatar', 'body', 'createdAt']) &&
+        data.keys().hasOnly(['photoId', 'authorUid', 'authorName', 'authorAvatar', 'body', 'createdAt']) &&
+        isValidId(data.photoId) &&
+        isValidId(data.authorUid) &&
+        data.authorName is string && data.authorName.size() >= 1 && data.authorName.size() <= 80 &&
+        data.authorAvatar is string && data.authorAvatar.size() <= 512 &&
+        data.body is string && data.body.size() >= 1 && data.body.size() <= 500 &&
+        data.createdAt is timestamp;
+    }
+
+    function isValidFavorite(data) {
+      return data.keys().hasAll(['photoId', 'userUid', 'createdAt']) &&
+        data.keys().hasOnly(['photoId', 'userUid', 'createdAt']) &&
+        isValidId(data.photoId) &&
+        isValidId(data.userUid) &&
+        data.createdAt is timestamp;
+    }
+
+    function isValidRemovalRequest(data) {
+      return data.keys().hasAll([
+          'photoId', 'photoCaption', 'photoImageUrl', 'requestedByUid',
+          'requestedByName', 'reason', 'status', 'adminNote', 'resolvedByUid',
+          'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'photoId', 'photoCaption', 'photoImageUrl', 'requestedByUid',
+          'requestedByName', 'reason', 'status', 'adminNote', 'resolvedByUid',
+          'createdAt', 'updatedAt'
+        ]) &&
+        isValidId(data.photoId) &&
+        data.photoCaption is string && data.photoCaption.size() <= 400 &&
+        data.photoImageUrl is string && data.photoImageUrl.size() >= 1 && data.photoImageUrl.size() <= 512 &&
+        isValidId(data.requestedByUid) &&
+        data.requestedByName is string && data.requestedByName.size() >= 1 && data.requestedByName.size() <= 80 &&
+        data.reason is string && data.reason.size() >= 3 && data.reason.size() <= 400 &&
+        data.status is string && data.status in ['pending', 'approved', 'declined'] &&
+        data.adminNote is string && data.adminNote.size() <= 300 &&
+        data.resolvedByUid is string && data.resolvedByUid.size() <= 128 &&
+        (data.resolvedByUid == '' || isValidId(data.resolvedByUid)) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    // --- Collection Rules ---
+
+    // 1. Albums metadata & seeding sentinel
+    match /albums/{albumId} {
+      allow get: if isSignedIn() && isValidId(albumId) && (isAdmin() || albumId == 'elena-marcus-2026');
+      allow list: if isAdmin();
+      allow create, update: if isAdmin() && isValidId(albumId) && isValidAlbum(incoming()) && incoming().updatedAt == request.time;
+      allow delete: if false;
+    }
+
+    // 2. Admins (PII isolated: email field strictly protected)
+    match /admins/{adminUid} {
+      allow get: if isSignedIn() && isValidId(adminUid) && (isAdmin() || adminUid == request.auth.uid);
+      allow list: if isAdmin();
+      allow create: if isAdmin() && isValidId(adminUid) && isValidAdmin(incoming()) &&
+        incoming().uid == adminUid &&
+        incoming().grantedBy == request.auth.uid &&
+        incoming().createdAt == request.time;
+      allow update: if false;
+      allow delete: if isAdmin() && isValidId(adminUid) && adminUid != request.auth.uid;
+    }
+
+    // 3. Shared Wedding Photos
+    match /photos/{photoId} {
+      allow get: if isSignedIn() && isValidId(photoId) && (
+        isAdmin() ||
+        existing().albumId == 'elena-marcus-2026'
+      );
+      allow list: if isSignedIn() && (
+        isAdmin() ||
+        existing().albumId == 'elena-marcus-2026'
+      );
+
+      allow create: if isVerifiedUser() && isValidId(photoId) &&
+        isValidPhoto(incoming()) &&
+        incoming().uploaderUid == request.auth.uid &&
+        (!('isFeatured' in incoming()) || incoming().isFeatured == false || isAdmin()) &&
+        incoming().status == 'active' &&
+        incoming().commentCount == 0 &&
+        incoming().favoritesCount == 0 &&
+        incoming().lastCommentId == '' &&
+        incoming().activeRemovalRequestId == '' &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+
+      allow update: if isVerifiedUser() && isValidId(photoId) &&
+        isValidPhoto(incoming()) &&
+        incoming().albumId == existing().albumId &&
+        incoming().imageUrl == existing().imageUrl &&
+        incoming().uploaderUid == existing().uploaderUid &&
+        incoming().uploaderName == existing().uploaderName &&
+        incoming().uploaderAvatar == existing().uploaderAvatar &&
+        incoming().width == existing().width &&
+        incoming().height == existing().height &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time && (
+          // Action A (Admin Tier): Moderate photo metadata, featured status, or removal status
+          (isAdmin() && incoming().diff(existing()).affectedKeys().hasOnly(['caption', 'chapter', 'isFeatured', 'status', 'activeRemovalRequestId', 'updatedAt'])) ||
+          // Action B (Guest Tier): Atomic comment counter increment paired with new comment
+          (
+            incoming().diff(existing()).affectedKeys().hasOnly(['commentCount', 'lastCommentId', 'updatedAt']) &&
+            incoming().commentCount == existing().commentCount + 1 &&
+            isValidId(incoming().lastCommentId) &&
+            existsAfter(/databases/$(database)/documents/photos/$(photoId)/comments/$(incoming().lastCommentId))
+          ) ||
+          // Action C (Uploader Tier): Request removal consent from admin (atomic with removalRequest)
+          (
+            existing().uploaderUid == request.auth.uid &&
+            existing().status == 'active' &&
+            incoming().status == 'removal_requested' &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['status', 'activeRemovalRequestId', 'updatedAt']) &&
+            isValidId(incoming().activeRemovalRequestId) &&
+            existsAfter(/databases/$(database)/documents/removalRequests/$(incoming().activeRemovalRequestId))
+          ) ||
+          // Action D1 (Guest Tier): Atomic favorite bookmark creation
+          (
+            incoming().diff(existing()).affectedKeys().hasOnly(['favoritesCount', 'updatedAt']) &&
+            !exists(/databases/$(database)/documents/favorites/$(request.auth.uid + '_' + photoId)) &&
+            existsAfter(/databases/$(database)/documents/favorites/$(request.auth.uid + '_' + photoId)) &&
+            (
+              ('favoritesCount' in existing() && incoming().favoritesCount == existing().favoritesCount + 1) ||
+              (!('favoritesCount' in existing()) && incoming().favoritesCount == 1)
+            )
+          ) ||
+          // Action D2 (Guest Tier): Atomic favorite bookmark removal
+          (
+            incoming().diff(existing()).affectedKeys().hasOnly(['favoritesCount', 'updatedAt']) &&
+            exists(/databases/$(database)/documents/favorites/$(request.auth.uid + '_' + photoId)) &&
+            !existsAfter(/databases/$(database)/documents/favorites/$(request.auth.uid + '_' + photoId)) &&
+            'favoritesCount' in existing() &&
+            existing().favoritesCount > 0 &&
+            incoming().favoritesCount == existing().favoritesCount - 1
+          )
+        );
+
+      // CRITICAL: Guests cannot delete photos without admin consent
+      allow delete: if isAdmin() && isValidId(photoId);
+
+      // 4. Real-Time Photo Comments (Subcollection under Master Gate)
+      match /comments/{commentId} {
+        allow get: if isSignedIn() && isValidId(photoId) && isValidId(commentId) &&
+          get(/databases/$(database)/documents/photos/$(photoId)).data.albumId == 'elena-marcus-2026';
+        allow list: if isSignedIn() && isValidId(photoId) &&
+          get(/databases/$(database)/documents/photos/$(photoId)).data.albumId == 'elena-marcus-2026';
+
+        allow create: if isVerifiedUser() && isValidId(photoId) && isValidId(commentId) &&
+          isValidComment(incoming()) &&
+          incoming().photoId == photoId &&
+          incoming().authorUid == request.auth.uid &&
+          incoming().createdAt == request.time &&
+          exists(/databases/$(database)/documents/photos/$(photoId)) &&
+          get(/databases/$(database)/documents/photos/$(photoId)).data.albumId == 'elena-marcus-2026' &&
+          get(/databases/$(database)/documents/photos/$(photoId)).data.status in ['active', 'removal_requested'] &&
+          getAfter(/databases/$(database)/documents/photos/$(photoId)).data.commentCount == get(/databases/$(database)/documents/photos/$(photoId)).data.commentCount + 1 &&
+          getAfter(/databases/$(database)/documents/photos/$(photoId)).data.lastCommentId == commentId;
+
+        allow update: if false;
+        allow delete: if isAdmin() && isValidId(photoId) && isValidId(commentId);
+      }
+    }
+
+    // 5. Guest Photo Favorites (Deterministic ID: {userUid}_{photoId})
+    match /favorites/{favoriteId} {
+      allow get: if isSignedIn() && isValidId(favoriteId) && (
+        isAdmin() ||
+        existing().userUid == request.auth.uid
+      );
+      allow list: if isSignedIn() && (
+        isAdmin() ||
+        existing().userUid == request.auth.uid
+      );
+
+      allow create: if isVerifiedUser() && isValidId(favoriteId) &&
+        isValidFavorite(incoming()) &&
+        incoming().userUid == request.auth.uid &&
+        favoriteId == request.auth.uid + '_' + incoming().photoId &&
+        incoming().createdAt == request.time &&
+        exists(/databases/$(database)/documents/photos/$(incoming().photoId)) &&
+        get(/databases/$(database)/documents/photos/$(incoming().photoId)).data.albumId == 'elena-marcus-2026' &&
+        (
+          ('favoritesCount' in get(/databases/$(database)/documents/photos/$(incoming().photoId)).data &&
+           getAfter(/databases/$(database)/documents/photos/$(incoming().photoId)).data.favoritesCount ==
+           get(/databases/$(database)/documents/photos/$(incoming().photoId)).data.favoritesCount + 1) ||
+          (!('favoritesCount' in get(/databases/$(database)/documents/photos/$(incoming().photoId)).data) &&
+           getAfter(/databases/$(database)/documents/photos/$(incoming().photoId)).data.favoritesCount == 1)
+        );
+
+      allow update: if false;
+
+      allow delete: if isVerifiedUser() && isValidId(favoriteId) &&
+        existing().userUid == request.auth.uid &&
+        exists(/databases/$(database)/documents/photos/$(existing().photoId)) &&
+        'favoritesCount' in get(/databases/$(database)/documents/photos/$(existing().photoId)).data &&
+        get(/databases/$(database)/documents/photos/$(existing().photoId)).data.favoritesCount > 0 &&
+        getAfter(/databases/$(database)/documents/photos/$(existing().photoId)).data.favoritesCount ==
+        get(/databases/$(database)/documents/photos/$(existing().photoId)).data.favoritesCount - 1;
+    }
+
+    // 6. Removal Consent Requests
+    match /removalRequests/{requestId} {
+      allow get: if isSignedIn() && isValidId(requestId) && (
+        isAdmin() ||
+        existing().requestedByUid == request.auth.uid
+      );
+      allow list: if isSignedIn() && (
+        isAdmin() ||
+        existing().requestedByUid == request.auth.uid
+      );
+
+      allow create: if isVerifiedUser() && isValidId(requestId) &&
+        isValidRemovalRequest(incoming()) &&
+        incoming().requestedByUid == request.auth.uid &&
+        incoming().status == 'pending' &&
+        incoming().adminNote == '' &&
+        incoming().resolvedByUid == '' &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time &&
+        exists(/databases/$(database)/documents/photos/$(incoming().photoId)) &&
+        get(/databases/$(database)/documents/photos/$(incoming().photoId)).data.uploaderUid == request.auth.uid &&
+        get(/databases/$(database)/documents/photos/$(incoming().photoId)).data.status == 'active' &&
+        getAfter(/databases/$(database)/documents/photos/$(incoming().photoId)).data.status == 'removal_requested' &&
+        getAfter(/databases/$(database)/documents/photos/$(incoming().photoId)).data.activeRemovalRequestId == requestId;
+
+      allow update: if isAdmin() && isValidId(requestId) &&
+        isValidRemovalRequest(incoming()) &&
+        existing().status == 'pending' &&
+        incoming().status in ['approved', 'declined'] &&
+        incoming().photoId == existing().photoId &&
+        incoming().photoCaption == existing().photoCaption &&
+        incoming().photoImageUrl == existing().photoImageUrl &&
+        incoming().requestedByUid == existing().requestedByUid &&
+        incoming().requestedByName == existing().requestedByName &&
+        incoming().reason == existing().reason &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().resolvedByUid == request.auth.uid &&
+        incoming().updatedAt == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['status', 'adminNote', 'resolvedByUid', 'updatedAt']) && (
+          (
+            incoming().status == 'approved' &&
+            !existsAfter(/databases/$(database)/documents/photos/$(existing().photoId))
+          ) ||
+          (
+            incoming().status == 'declined' &&
+            getAfter(/databases/$(database)/documents/photos/$(existing().photoId)).data.status == 'active' &&
+            getAfter(/databases/$(database)/documents/photos/$(existing().photoId)).data.activeRemovalRequestId == ''
+          )
+        );
+
+      allow delete: if isAdmin() && isValidId(requestId);
+    }
+  }
+}

@@ -1,0 +1,36 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Elena &amp; Marcus · Wedding Album</title>
+    <meta
+      name="description"
+      content="Real-time collaborative wedding photography album where guests upload, view, and comment on captured moments, with host consent required for photo removal."
+    />
+    <meta property="og:title" content="Elena &amp; Marcus · Wedding Album" />
+    <meta
+      property="og:description"
+      content="Real-time collaborative wedding photography album where guests upload, view, and comment on captured moments, with host consent required for photo removal."
+    />
+    <meta property="og:type" content="website" />
+    <meta name="twitter:card" content="summary_large_image" />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Cormorant+Garamond:ital,wght@0,400;0,500;0,600;1,400&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap"
+      rel="stylesheet"
+    />
+    <script>
+      try {
+        if (localStorage.getItem('wedding-album-theme') === 'dark') {
+          document.documentElement.classList.add('dark');
+        }
+      } catch (e) {}
+    </script>
+  </head>
+  <body class="bg-[#FAF9F6] text-[#18181B] dark:bg-[#0B0B0C] dark:text-[#F4F4F5] antialiased selection:bg-[#1B4332] selection:text-white transition-colors">
+    <div id="root"></div>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>
