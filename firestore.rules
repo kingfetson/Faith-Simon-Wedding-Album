@@ -39,7 +39,7 @@ service cloud.firestore {
       return data.keys().hasAll(['title', 'subtitle', 'seededHighlights', 'updatedAt']) &&
         data.keys().hasOnly([
           'title', 'subtitle', 'coverImageUrl', 'heroMediaType', 'heroVideoUrl',
-          'heroFocalPosition', 'passcodeEnabled', 'passcodeSha256',
+          'heroFocalPosition', 'passcodeEnabled', 'passcodeSha256', 'activeTrackId',
           'seededHighlights', 'updatedAt'
         ]) &&
         data.title is string && data.title.size() >= 1 && data.title.size() <= 120 &&
@@ -50,8 +50,21 @@ service cloud.firestore {
         (!('heroFocalPosition' in data) || (data.heroFocalPosition is string && data.heroFocalPosition in ['top', 'center', 'bottom'])) &&
         (!('passcodeEnabled' in data) || data.passcodeEnabled is bool) &&
         (!('passcodeSha256' in data) || (data.passcodeSha256 is string && data.passcodeSha256.size() <= 64 && data.passcodeSha256.matches('^$|^[a-f0-9]{64}$'))) &&
+        (!('activeTrackId' in data) || (data.activeTrackId is string && data.activeTrackId.size() <= 128 && (data.activeTrackId == '' || isValidId(data.activeTrackId)))) &&
         data.seededHighlights is bool &&
         data.updatedAt is timestamp;
+    }
+
+    function isValidAudioTrack(data) {
+      return data.keys().hasAll(['albumId', 'title', 'artist', 'audioUrl', 'durationSeconds', 'uploadedByUid', 'createdAt']) &&
+        data.keys().hasOnly(['albumId', 'title', 'artist', 'audioUrl', 'durationSeconds', 'uploadedByUid', 'createdAt']) &&
+        data.albumId is string && data.albumId == 'elena-marcus-2026' &&
+        data.title is string && data.title.size() >= 1 && data.title.size() <= 120 &&
+        data.artist is string && data.artist.size() <= 80 &&
+        data.audioUrl is string && data.audioUrl.size() >= 1 && data.audioUrl.size() <= 512 &&
+        data.durationSeconds is number && data.durationSeconds >= 0 && data.durationSeconds <= 7200 &&
+        isValidId(data.uploadedByUid) &&
+        data.createdAt is timestamp;
     }
 
     function isValidAdmin(data) {
@@ -192,6 +205,25 @@ service cloud.firestore {
       allow list: if isAdmin();
       allow create, update: if isAdmin() && isValidId(albumId) && isValidAlbum(incoming()) && incoming().updatedAt == request.time;
       allow delete: if false;
+
+      // 1b. Uploaded Full MP3 Audio Music Tracks
+      match /tracks/{trackId} {
+        allow get: if isSignedIn() && isValidId(albumId) && isValidId(trackId) && (
+          isAdmin() ||
+          albumId == 'elena-marcus-2026'
+        );
+        allow list: if isSignedIn() && isValidId(albumId) && (
+          isAdmin() ||
+          albumId == 'elena-marcus-2026'
+        );
+        allow create: if isAdmin() && isValidId(albumId) && isValidId(trackId) &&
+          isValidAudioTrack(incoming()) &&
+          incoming().albumId == albumId &&
+          incoming().uploadedByUid == request.auth.uid &&
+          incoming().createdAt == request.time;
+        allow update: if false;
+        allow delete: if isAdmin() && isValidId(albumId) && isValidId(trackId);
+      }
     }
 
     // 2. Admins (PII isolated: email field strictly protected)

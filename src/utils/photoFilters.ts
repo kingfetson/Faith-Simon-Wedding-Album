@@ -194,12 +194,64 @@ export function getOrientedDimensions(
   return { width, height };
 }
 
+export type DecodedImageSource = ImageBitmap | HTMLImageElement;
+
+export function getSourceDimensions(
+  source: DecodedImageSource | HTMLCanvasElement
+): { width: number; height: number } {
+  if (typeof HTMLImageElement !== 'undefined' && source instanceof HTMLImageElement) {
+    return {
+      width: Math.max(1, source.naturalWidth || source.width),
+      height: Math.max(1, source.naturalHeight || source.height),
+    };
+  }
+  return {
+    width: Math.max(1, source.width),
+    height: Math.max(1, source.height),
+  };
+}
+
+export function closeDecodedSource(source: DecodedImageSource | null | undefined): void {
+  if (source && typeof ImageBitmap !== 'undefined' && source instanceof ImageBitmap) {
+    try {
+      source.close();
+    } catch {
+      // Already closed
+    }
+  }
+}
+
+export async function decodeImageSource(file: File): Promise<DecodedImageSource> {
+  if (typeof createImageBitmap === 'function') {
+    try {
+      return await createImageBitmap(file);
+    } catch {
+      // Fall back to standard Image element decoder below
+    }
+  }
+
+  return await new Promise<HTMLImageElement>((resolve, reject) => {
+    const url = URL.createObjectURL(file);
+    const img = new Image();
+    img.onload = () => {
+      URL.revokeObjectURL(url);
+      resolve(img);
+    };
+    img.onerror = () => {
+      URL.revokeObjectURL(url);
+      reject(new Error(`Unable to read image file "${file.name}".`));
+    };
+    img.src = url;
+  });
+}
+
 export function getOrientedSource(
-  bitmap: ImageBitmap,
+  bitmap: DecodedImageSource,
   rotation: PhotoRotationDeg = 0
-): ImageBitmap | HTMLCanvasElement {
+): DecodedImageSource | HTMLCanvasElement {
   if (rotation === 0) return bitmap;
-  const { width, height } = getOrientedDimensions(bitmap.width, bitmap.height, rotation);
+  const dims = getSourceDimensions(bitmap);
+  const { width, height } = getOrientedDimensions(dims.width, dims.height, rotation);
   const rotatedCanvas = document.createElement('canvas');
   rotatedCanvas.width = Math.max(1, width);
   rotatedCanvas.height = Math.max(1, height);
@@ -208,7 +260,7 @@ export function getOrientedSource(
   rCtx.save();
   rCtx.translate(rotatedCanvas.width / 2, rotatedCanvas.height / 2);
   rCtx.rotate((rotation * Math.PI) / 180);
-  rCtx.drawImage(bitmap, -bitmap.width / 2, -bitmap.height / 2);
+  rCtx.drawImage(bitmap, -dims.width / 2, -dims.height / 2);
   rCtx.restore();
   return rotatedCanvas;
 }
@@ -259,7 +311,7 @@ export function computeCropRect(
 }
 
 function renderFilteredPass(
-  source: ImageBitmap | HTMLCanvasElement,
+  source: DecodedImageSource | HTMLCanvasElement,
   canvas: HTMLCanvasElement,
   ctx: CanvasRenderingContext2D,
   preset: PhotoFilterPreset,
@@ -319,7 +371,7 @@ function renderFilteredPass(
 }
 
 export function drawFilteredSourceToCanvas(
-  source: ImageBitmap | HTMLCanvasElement,
+  source: DecodedImageSource | HTMLCanvasElement,
   canvas: HTMLCanvasElement,
   ctx: CanvasRenderingContext2D,
   filterId: PhotoFilterId,
@@ -331,7 +383,8 @@ export function drawFilteredSourceToCanvas(
     1,
     Math.max(0, Number.isFinite(intensity) ? intensity : 1)
   );
-  const { sx, sy, sw, sh } = computeCropRect(source.width, source.height, crop);
+  const dims = getSourceDimensions(source);
+  const { sx, sy, sw, sh } = computeCropRect(dims.width, dims.height, crop);
 
   if (filterId === 'original' || clampedIntensity <= 0.01) {
     ctx.drawImage(source, sx, sy, sw, sh, 0, 0, canvas.width, canvas.height);
@@ -362,7 +415,7 @@ export function drawFilteredSourceToCanvas(
 }
 
 export function drawFilteredBitmapToCanvas(
-  bitmap: ImageBitmap,
+  bitmap: DecodedImageSource,
   canvas: HTMLCanvasElement,
   ctx: CanvasRenderingContext2D,
   filterId: PhotoFilterId,

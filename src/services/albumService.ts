@@ -22,6 +22,7 @@ import {
   FIELD_LIMITS,
   HERO_COVER_IMAGE,
   type AlbumRecord,
+  type AudioTrackRecord,
   type CommentRecord,
   type FocalPosition,
   type HeroMediaType,
@@ -31,11 +32,14 @@ import {
   type WeddingChapter,
 } from '../types/album';
 import {
+  closeDecodedSource,
   computeCropRect,
+  decodeImageSource,
   DEFAULT_PHOTO_CROP,
   drawFilteredSourceToCanvas,
   getOrientedDimensions,
   getOrientedSource,
+  getSourceDimensions,
   type PhotoCropState,
   type PhotoFilterId,
 } from '../utils/photoFilters';
@@ -77,6 +81,188 @@ export async function sha256Hex(value: string): Promise<string> {
   return hashArray.map((b) => b.toString(16).padStart(2, '0')).join('');
 }
 
+const RETRYABLE_HTTP_STATUSES = new Set([408, 429, 500, 502, 503, 504]);
+
+function waitMs(ms: number): Promise<void> {
+  return new Promise((resolve) => window.setTimeout(resolve, ms));
+}
+
+export function formatFriendlyError(err: unknown, fallback = 'Upload failed.'): string {
+  if (!(err instanceof Error)) return fallback;
+  let message = err.message || fallback;
+  try {
+    const parsed = JSON.parse(message) as { error?: string };
+    if (parsed && typeof parsed.error === 'string' && parsed.error.trim()) {
+      message = parsed.error.trim();
+    }
+  } catch {
+    // Plain error message
+  }
+  if (/failed to fetch|networkerror|load failed|network request failed/i.test(message)) {
+    return 'Connection interrupted. Please check your internet and tap retry.';
+  }
+  if (/aborted|timeout/i.test(message)) {
+    return 'Request timed out on a slow connection. Tap retry to finish uploading.';
+  }
+  return message;
+}
+
+async function fetchWithRetry(
+  url: string,
+  makeInit: (idToken: string) => RequestInit,
+  user: User,
+  options: { maxAttempts?: number; timeoutMs?: number } = {}
+): Promise<Response> {
+  const maxAttempts = options.maxAttempts ?? 4;
+  const timeoutMs = options.timeoutMs ?? 60_000;
+  let forceRefresh = false;
+  let refreshedOnce = false;
+  let lastError: Error | null = null;
+
+  for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+    const idToken = await user.getIdToken(forceRefresh);
+    forceRefresh = false;
+    const controller = new AbortController();
+    const timeoutId = window.setTimeout(() => controller.abort(), timeoutMs);
+
+    try {
+      const init = makeInit(idToken);
+      const response = await fetch(url, {
+        ...init,
+        signal: controller.signal,
+      });
+      window.clearTimeout(timeoutId);
+
+      if (response.status === 401 && !refreshedOnce) {
+        refreshedOnce = true;
+        forceRefresh = true;
+        continue;
+      }
+
+      if (RETRYABLE_HTTP_STATUSES.has(response.status) && attempt < maxAttempts - 1) {
+        const retryAfterHeader = response.headers.get('retry-after');
+        const retryAfterSec = retryAfterHeader ? Number(retryAfterHeader) : NaN;
+        const backoff =
+          Number.isFinite(retryAfterSec) && retryAfterSec > 0
+            ? Math.min(10_000, retryAfterSec * 1000)
+            : Math.min(7000, 650 * 2 ** attempt) + Math.round(Math.random() * 250);
+        await waitMs(backoff);
+        continue;
+      }
+
+      return response;
+    } catch (err) {
+      window.clearTimeout(timeoutId);
+      lastError =
+        err instanceof Error
+          ? err
+          : new Error('Temporary network error during upload.');
+      if (attempt < maxAttempts - 1) {
+        const backoff = Math.min(7000, 650 * 2 ** attempt) + Math.round(Math.random() * 250);
+        await waitMs(backoff);
+        continue;
+      }
+    }
+  }
+
+  throw lastError || new Error('Network request failed after retries.');
+}
+
+async function runFirestoreWithRetry<T>(fn: () => Promise<T>, maxAttempts = 4): Promise<T> {
+  let lastErr: unknown;
+  for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+    try {
+      return await fn();
+    } catch (err) {
+      lastErr = err;
+      const code =
+        typeof (err as { code?: unknown })?.code === 'string'
+          ? (err as { code: string }).code
+          : '';
+      const msg = err instanceof Error ? err.message : '';
+      const isTransient =
+        /unavailable|deadline-exceeded|aborted|resource-exhausted|internal/i.test(
+          `${code} ${msg}`
+        );
+      if (!isTransient || attempt >= maxAttempts - 1) {
+        throw err;
+      }
+      await waitMs(Math.min(5000, 500 * 2 ** attempt) + Math.round(Math.random() * 200));
+    }
+  }
+  throw lastErr;
+}
+
+function canvasToJpegBlob(canvas: HTMLCanvasElement, quality: number): Promise<Blob> {
+  return new Promise((resolve, reject) => {
+    canvas.toBlob(
+      (blob) => {
+        if (blob && blob.size > 0) {
+          resolve(blob);
+        } else {
+          reject(new Error('Unable to encode photograph.'));
+        }
+      },
+      'image/jpeg',
+      quality
+    );
+  });
+}
+
+export async function compressWeddingImageBlob(
+  file: File,
+  filterId: PhotoFilterId = 'original',
+  crop: PhotoCropState = DEFAULT_PHOTO_CROP,
+  highQualityMode = false,
+  filterIntensity = 1
+): Promise<{ blob: Blob; width: number; height: number }> {
+  const sourceImage = await decodeImageSource(file);
+  try {
+    const srcDims = getSourceDimensions(sourceImage);
+    const oriented = getOrientedDimensions(srcDims.width, srcDims.height, crop.rotation || 0);
+    const { sw, sh } = computeCropRect(oriented.width, oriented.height, crop);
+    const maxDimension = highQualityMode ? 3200 : 2048;
+    const maxTargetBytes = highQualityMode ? 7 * 1024 * 1024 : 3.8 * 1024 * 1024;
+    let targetWidth = Math.round(sw);
+    let targetHeight = Math.round(sh);
+
+    if (targetWidth > maxDimension || targetHeight > maxDimension) {
+      if (targetWidth >= targetHeight) {
+        targetHeight = Math.round((targetHeight * maxDimension) / targetWidth);
+        targetWidth = maxDimension;
+      } else {
+        targetWidth = Math.round((targetWidth * maxDimension) / targetHeight);
+        targetHeight = maxDimension;
+      }
+    }
+
+    const canvas = document.createElement('canvas');
+    canvas.width = Math.min(20000, Math.max(1, targetWidth));
+    canvas.height = Math.min(20000, Math.max(1, targetHeight));
+    const ctx = canvas.getContext('2d');
+    if (!ctx) {
+      throw new Error('Could not initialize image processor.');
+    }
+
+    const orientedSource = getOrientedSource(sourceImage, crop.rotation || 0);
+    drawFilteredSourceToCanvas(orientedSource, canvas, ctx, filterId, crop, filterIntensity);
+
+    const qualities = highQualityMode ? [0.92, 0.85, 0.78, 0.7] : [0.88, 0.8, 0.72];
+    let blob = await canvasToJpegBlob(canvas, qualities[0]);
+    for (let i = 1; i < qualities.length && blob.size > maxTargetBytes; i += 1) {
+      blob = await canvasToJpegBlob(canvas, qualities[i]);
+    }
+
+    return {
+      blob,
+      width: canvas.width,
+      height: canvas.height,
+    };
+  } finally {
+    closeDecodedSource(sourceImage);
+  }
+}
+
 export async function compressWeddingImage(
   file: File,
   filterId: PhotoFilterId = 'original',
@@ -84,43 +270,47 @@ export async function compressWeddingImage(
   highQualityMode = false,
   filterIntensity = 1
 ): Promise<{ dataUrl: string; width: number; height: number }> {
-  const bitmap = await createImageBitmap(file);
-  const oriented = getOrientedDimensions(bitmap.width, bitmap.height, crop.rotation || 0);
-  const { sw, sh } = computeCropRect(oriented.width, oriented.height, crop);
-  const maxDimension = highQualityMode ? 3840 : 1800;
-  const jpegQuality = highQualityMode ? 0.95 : 0.86;
-  let targetWidth = Math.round(sw);
-  let targetHeight = Math.round(sh);
+  const { blob, width, height } = await compressWeddingImageBlob(
+    file,
+    filterId,
+    crop,
+    highQualityMode,
+    filterIntensity
+  );
+  const dataUrl = await new Promise<string>((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(typeof reader.result === 'string' ? reader.result : '');
+    reader.onerror = () => reject(new Error('Failed to serialize compressed photograph.'));
+    reader.readAsDataURL(blob);
+  });
+  return { dataUrl, width, height };
+}
 
-  if (targetWidth > maxDimension || targetHeight > maxDimension) {
-    if (targetWidth >= targetHeight) {
-      targetHeight = Math.round((targetHeight * maxDimension) / targetWidth);
-      targetWidth = maxDimension;
-    } else {
-      targetWidth = Math.round((targetWidth * maxDimension) / targetHeight);
-      targetHeight = maxDimension;
-    }
+async function uploadImageBlob(user: User, blob: Blob, fallbackError: string): Promise<string> {
+  const response = await fetchWithRetry(
+    '/api/uploads/binary',
+    (idToken) => ({
+      method: 'POST',
+      headers: {
+        'Content-Type': blob.type || 'image/jpeg',
+        Authorization: `Bearer ${idToken}`,
+      },
+      body: blob,
+    }),
+    user,
+    { maxAttempts: 4, timeoutMs: 75_000 }
+  );
+
+  if (!response.ok) {
+    const errBody = (await response.json().catch(() => ({}))) as { error?: string };
+    throw new Error(errBody.error || fallbackError);
   }
 
-  const canvas = document.createElement('canvas');
-  canvas.width = Math.max(1, targetWidth);
-  canvas.height = Math.max(1, targetHeight);
-  const ctx = canvas.getContext('2d');
-  if (!ctx) {
-    bitmap.close();
-    throw new Error('Could not initialize image processor.');
+  const body = (await response.json()) as { url?: string };
+  if (!body.url) {
+    throw new Error(fallbackError);
   }
-
-  const source = getOrientedSource(bitmap, crop.rotation || 0);
-  drawFilteredSourceToCanvas(source, canvas, ctx, filterId, crop, filterIntensity);
-  bitmap.close();
-
-  const dataUrl = canvas.toDataURL('image/jpeg', jpegQuality);
-  return {
-    dataUrl,
-    width: canvas.width,
-    height: canvas.height,
-  };
+  return clampString(body.url, 512);
 }
 
 async function renderCaptionAnalysisDataUrl(
@@ -129,36 +319,39 @@ async function renderCaptionAnalysisDataUrl(
   crop: PhotoCropState = DEFAULT_PHOTO_CROP,
   filterIntensity = 1
 ): Promise<string> {
-  const bitmap = await createImageBitmap(file);
-  const oriented = getOrientedDimensions(bitmap.width, bitmap.height, crop.rotation || 0);
-  const { sw, sh } = computeCropRect(oriented.width, oriented.height, crop);
-  const maxDimension = 1024;
-  let targetWidth = Math.round(sw);
-  let targetHeight = Math.round(sh);
+  const sourceImage = await decodeImageSource(file);
+  try {
+    const srcDims = getSourceDimensions(sourceImage);
+    const oriented = getOrientedDimensions(srcDims.width, srcDims.height, crop.rotation || 0);
+    const { sw, sh } = computeCropRect(oriented.width, oriented.height, crop);
+    const maxDimension = 1024;
+    let targetWidth = Math.round(sw);
+    let targetHeight = Math.round(sh);
 
-  if (targetWidth > maxDimension || targetHeight > maxDimension) {
-    if (targetWidth >= targetHeight) {
-      targetHeight = Math.round((targetHeight * maxDimension) / targetWidth);
-      targetWidth = maxDimension;
-    } else {
-      targetWidth = Math.round((targetWidth * maxDimension) / targetHeight);
-      targetHeight = maxDimension;
+    if (targetWidth > maxDimension || targetHeight > maxDimension) {
+      if (targetWidth >= targetHeight) {
+        targetHeight = Math.round((targetHeight * maxDimension) / targetWidth);
+        targetWidth = maxDimension;
+      } else {
+        targetWidth = Math.round((targetWidth * maxDimension) / targetHeight);
+        targetHeight = maxDimension;
+      }
     }
-  }
 
-  const canvas = document.createElement('canvas');
-  canvas.width = Math.max(1, targetWidth);
-  canvas.height = Math.max(1, targetHeight);
-  const ctx = canvas.getContext('2d');
-  if (!ctx) {
-    bitmap.close();
-    throw new Error('Could not prepare photograph for caption analysis.');
-  }
+    const canvas = document.createElement('canvas');
+    canvas.width = Math.max(1, targetWidth);
+    canvas.height = Math.max(1, targetHeight);
+    const ctx = canvas.getContext('2d');
+    if (!ctx) {
+      throw new Error('Could not prepare photograph for caption analysis.');
+    }
 
-  const source = getOrientedSource(bitmap, crop.rotation || 0);
-  drawFilteredSourceToCanvas(source, canvas, ctx, filterId, crop, filterIntensity);
-  bitmap.close();
-  return canvas.toDataURL('image/jpeg', 0.82);
+    const source = getOrientedSource(sourceImage, crop.rotation || 0);
+    drawFilteredSourceToCanvas(source, canvas, ctx, filterId, crop, filterIntensity);
+    return canvas.toDataURL('image/jpeg', 0.82);
+  } finally {
+    closeDecodedSource(sourceImage);
+  }
 }
 
 export interface PhotoSuggestionResult {
@@ -193,21 +386,24 @@ export async function suggestPhotoCaption(params: {
     crop,
     filterIntensity
   );
-  const idToken = await user.getIdToken();
-
-  const response = await fetch('/api/caption', {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      Authorization: `Bearer ${idToken}`,
-    },
-    body: JSON.stringify({
-      dataUrl,
-      chapter,
-      albumTitle,
-      albumSubtitle,
+  const response = await fetchWithRetry(
+    '/api/caption',
+    (idToken) => ({
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${idToken}`,
+      },
+      body: JSON.stringify({
+        dataUrl,
+        chapter,
+        albumTitle,
+        albumSubtitle,
+      }),
     }),
-  });
+    user,
+    { maxAttempts: 3, timeoutMs: 45_000 }
+  );
 
   if (!response.ok) {
     const errBody = (await response.json().catch(() => ({}))) as { error?: string };
@@ -459,19 +655,23 @@ export async function requestServerUpscale(params: {
   onProgress?: (percent: number) => void;
 }): Promise<UpscaleResult> {
   const { user, sourceUrl, mediaType, targetPreset = 'uhd', onProgress } = params;
-  const startToken = await user.getIdToken();
-  const res = await fetch('/api/upscale', {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      Authorization: `Bearer ${startToken}`,
-    },
-    body: JSON.stringify({
-      sourceUrl,
-      mediaType,
-      targetPreset,
+  const res = await fetchWithRetry(
+    '/api/upscale',
+    (startToken) => ({
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${startToken}`,
+      },
+      body: JSON.stringify({
+        sourceUrl,
+        mediaType,
+        targetPreset,
+      }),
     }),
-  });
+    user,
+    { maxAttempts: 3, timeoutMs: 120_000 }
+  );
 
   if (!res.ok) {
     const errBody = (await res.json().catch(() => ({}))) as { error?: string };
@@ -483,11 +683,15 @@ export async function requestServerUpscale(params: {
 
   const maxAttempts = 360; // up to ~5 minutes for long wedding videos
   for (let attempt = 0; attempt < maxAttempts && job.status === 'processing'; attempt += 1) {
-    await new Promise((resolve) => window.setTimeout(resolve, 850));
-    const pollToken = await user.getIdToken();
-    const pollRes = await fetch(`/api/upscale/status/${encodeURIComponent(job.id)}`, {
-      headers: { Authorization: `Bearer ${pollToken}` },
-    });
+    await waitMs(850);
+    const pollRes = await fetchWithRetry(
+      `/api/upscale/status/${encodeURIComponent(job.id)}`,
+      (pollToken) => ({
+        headers: { Authorization: `Bearer ${pollToken}` },
+      }),
+      user,
+      { maxAttempts: 3, timeoutMs: 30_000 }
+    );
     if (!pollRes.ok) {
       const errBody = (await pollRes.json().catch(() => ({}))) as { error?: string };
       throw new Error(errBody.error || 'Lost connection while upscaling media.');
@@ -574,31 +778,18 @@ export async function uploadPhotoToAlbum(params: {
     upscaleQuality = false,
     onStage,
   } = params;
-  onStage?.(upscaleQuality ? 'Preparing 4K frame...' : 'Uploading...');
-  const { dataUrl, width, height } = await compressWeddingImage(
+  onStage?.(upscaleQuality ? 'Preparing 4K frame...' : 'Optimizing photo...');
+  const { blob, width, height } = await compressWeddingImageBlob(
     file,
     filterId,
     crop,
     upscaleQuality,
     filterIntensity
   );
-  const idToken = await user.getIdToken();
 
-  const uploadResponse = await fetch('/api/uploads', {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      Authorization: `Bearer ${idToken}`,
-    },
-    body: JSON.stringify({ dataUrl }),
-  });
+  onStage?.('Uploading...');
+  const url = await uploadImageBlob(user, blob, 'Failed to upload photograph.');
 
-  if (!uploadResponse.ok) {
-    const errBody = (await uploadResponse.json().catch(() => ({}))) as { error?: string };
-    throw new Error(errBody.error || 'Failed to upload photograph.');
-  }
-
-  const { url } = (await uploadResponse.json()) as { url: string };
   let upscaledFields: {
     upscaledUrl?: string;
     upscaledWidth?: number;
@@ -608,48 +799,58 @@ export async function uploadPhotoToAlbum(params: {
 
   if (upscaleQuality) {
     onStage?.('Upscaling to 4K...');
-    const upscaled = await requestServerUpscale({
-      user,
-      sourceUrl: url,
-      mediaType: 'photo',
-      targetPreset: 'uhd',
-    });
-    upscaledFields = {
-      upscaledUrl: upscaled.url,
-      upscaledWidth: upscaled.width,
-      upscaledHeight: upscaled.height,
-      qualityTier: upscaled.qualityTier,
-    };
+    try {
+      const upscaled = await requestServerUpscale({
+        user,
+        sourceUrl: url,
+        mediaType: 'photo',
+        targetPreset: 'uhd',
+      });
+      upscaledFields = {
+        upscaledUrl: upscaled.url,
+        upscaledWidth: Math.min(20000, Math.max(1, Math.round(upscaled.width))),
+        upscaledHeight: Math.min(20000, Math.max(1, Math.round(upscaled.height))),
+        qualityTier: upscaled.qualityTier,
+      };
+    } catch {
+      // Preserve uploaded high-resolution photograph if optional 4K upscale times out
+      upscaledFields = {};
+    }
   }
 
+  onStage?.('Saving to album...');
   const photoId = generateSafeId('photo');
   const path = `photos/${photoId}`;
   const cleanTags = sanitizeTaggedNames(taggedNames);
+  const safeW = Math.min(20000, Math.max(1, Math.round(width)));
+  const safeH = Math.min(20000, Math.max(1, Math.round(height)));
 
   try {
-    await setDoc(doc(db, 'photos', photoId), {
-      albumId: ALBUM_ID,
-      imageUrl: clampString(url, 512),
-      caption: clampString(caption, FIELD_LIMITS.CAPTION_MAX),
-      chapter,
-      uploaderUid: user.uid,
-      uploaderName: clampString(user.displayName || 'Wedding Guest', FIELD_LIMITS.NAME_MAX) || 'Wedding Guest',
-      uploaderAvatar: clampString(user.photoURL || '', 512),
-      width,
-      height,
-      isFeatured: false,
-      focalPosition,
-      mediaType: 'photo',
-      ...upscaledFields,
-      taggedNames: cleanTags,
-      status: 'active',
-      commentCount: 0,
-      favoritesCount: 0,
-      lastCommentId: '',
-      activeRemovalRequestId: '',
-      createdAt: serverTimestamp(),
-      updatedAt: serverTimestamp(),
-    });
+    await runFirestoreWithRetry(() =>
+      setDoc(doc(db, 'photos', photoId), {
+        albumId: ALBUM_ID,
+        imageUrl: url,
+        caption: clampString(caption, FIELD_LIMITS.CAPTION_MAX),
+        chapter,
+        uploaderUid: user.uid,
+        uploaderName: clampString(user.displayName || 'Wedding Guest', FIELD_LIMITS.NAME_MAX) || 'Wedding Guest',
+        uploaderAvatar: clampString(user.photoURL || '', 512),
+        width: safeW,
+        height: safeH,
+        isFeatured: false,
+        focalPosition,
+        mediaType: 'photo',
+        ...upscaledFields,
+        taggedNames: cleanTags,
+        status: 'active',
+        commentCount: 0,
+        favoritesCount: 0,
+        lastCommentId: '',
+        activeRemovalRequestId: '',
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      })
+    );
     return photoId;
   } catch (error) {
     handleFirestoreError(error, OperationType.CREATE, path);
@@ -667,24 +868,31 @@ function inferVideoContentType(file: File): string {
   return 'video/mp4';
 }
 
-const VIDEO_CHUNK_SIZE = 4 * 1024 * 1024;
+const VIDEO_CHUNK_SIZE = 2 * 1024 * 1024;
 
 async function uploadVideoBinaryFile(
   user: User,
   file: File,
   onProgress?: (percent: number) => void
 ): Promise<string> {
+  if (file.size <= 0) {
+    throw new Error('The selected video file is empty.');
+  }
   const contentType = inferVideoContentType(file);
   if (file.size <= VIDEO_CHUNK_SIZE) {
-    const idToken = await user.getIdToken();
-    const uploadResponse = await fetch('/api/uploads/video', {
-      method: 'POST',
-      headers: {
-        'Content-Type': contentType,
-        Authorization: `Bearer ${idToken}`,
-      },
-      body: file,
-    });
+    const uploadResponse = await fetchWithRetry(
+      '/api/uploads/video',
+      (idToken) => ({
+        method: 'POST',
+        headers: {
+          'Content-Type': contentType,
+          Authorization: `Bearer ${idToken}`,
+        },
+        body: file,
+      }),
+      user,
+      { maxAttempts: 4, timeoutMs: 90_000 }
+    );
 
     if (!uploadResponse.ok) {
       const errBody = (await uploadResponse.json().catch(() => ({}))) as { error?: string };
@@ -696,91 +904,108 @@ async function uploadVideoBinaryFile(
     return body.url;
   }
 
-  const initToken = await user.getIdToken();
-  const initRes = await fetch('/api/uploads/video/init', {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      Authorization: `Bearer ${initToken}`,
-    },
-    body: JSON.stringify({
-      contentType,
-      totalBytes: file.size,
-    }),
-  });
+  for (let sessionAttempt = 0; sessionAttempt < 2; sessionAttempt += 1) {
+    const initRes = await fetchWithRetry(
+      '/api/uploads/video/init',
+      (initToken) => ({
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${initToken}`,
+        },
+        body: JSON.stringify({
+          contentType,
+          totalBytes: file.size,
+        }),
+      }),
+      user,
+      { maxAttempts: 4, timeoutMs: 45_000 }
+    );
 
-  if (!initRes.ok) {
-    const errBody = (await initRes.json().catch(() => ({}))) as { error?: string };
-    throw new Error(errBody.error || 'Could not start video upload.');
-  }
-
-  const { uploadId } = (await initRes.json()) as { uploadId: string };
-  const totalChunks = Math.ceil(file.size / VIDEO_CHUNK_SIZE);
-
-  for (let chunkIndex = 0; chunkIndex < totalChunks; chunkIndex += 1) {
-    const start = chunkIndex * VIDEO_CHUNK_SIZE;
-    const end = Math.min(file.size, start + VIDEO_CHUNK_SIZE);
-    const slice = file.slice(start, end);
-    const token = await user.getIdToken();
-
-    const chunkRes = await fetch('/api/uploads/video/chunk', {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/octet-stream',
-        'X-Upload-Id': uploadId,
-        'X-Chunk-Index': String(chunkIndex),
-        Authorization: `Bearer ${token}`,
-      },
-      body: slice,
-    });
-
-    if (!chunkRes.ok) {
-      const errBody = (await chunkRes.json().catch(() => ({}))) as { error?: string };
-      throw new Error(errBody.error || 'Video chunk upload failed.');
+    if (!initRes.ok) {
+      const errBody = (await initRes.json().catch(() => ({}))) as { error?: string };
+      throw new Error(errBody.error || 'Could not start video upload.');
     }
 
-    onProgress?.(Math.min(99, Math.round((end / file.size) * 100)));
+    const { uploadId } = (await initRes.json()) as { uploadId: string };
+    const totalChunks = Math.ceil(file.size / VIDEO_CHUNK_SIZE);
+    let sessionLost = false;
+
+    for (let chunkIndex = 0; chunkIndex < totalChunks; chunkIndex += 1) {
+      const start = chunkIndex * VIDEO_CHUNK_SIZE;
+      const end = Math.min(file.size, start + VIDEO_CHUNK_SIZE);
+      const slice = file.slice(start, end);
+
+      const chunkRes = await fetchWithRetry(
+        '/api/uploads/video/chunk',
+        (token) => ({
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/octet-stream',
+            'X-Upload-Id': uploadId,
+            'X-Chunk-Index': String(chunkIndex),
+            'X-Chunk-Offset': String(start),
+            Authorization: `Bearer ${token}`,
+          },
+          body: slice,
+        }),
+        user,
+        { maxAttempts: 5, timeoutMs: 90_000 }
+      );
+
+      if (chunkRes.status === 404 && sessionAttempt === 0) {
+        sessionLost = true;
+        break;
+      }
+
+      if (!chunkRes.ok) {
+        const errBody = (await chunkRes.json().catch(() => ({}))) as { error?: string };
+        throw new Error(errBody.error || 'Video chunk upload failed.');
+      }
+
+      onProgress?.(Math.min(99, Math.round((end / file.size) * 100)));
+    }
+
+    if (sessionLost) {
+      onProgress?.(0);
+      continue;
+    }
+
+    const completeRes = await fetchWithRetry(
+      '/api/uploads/video/complete',
+      (completeToken) => ({
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${completeToken}`,
+        },
+        body: JSON.stringify({ uploadId }),
+      }),
+      user,
+      { maxAttempts: 4, timeoutMs: 60_000 }
+    );
+
+    if (completeRes.status === 404 && sessionAttempt === 0) {
+      onProgress?.(0);
+      continue;
+    }
+
+    if (!completeRes.ok) {
+      const errBody = (await completeRes.json().catch(() => ({}))) as { error?: string };
+      throw new Error(errBody.error || 'Could not finalize video upload.');
+    }
+
+    const body = (await completeRes.json()) as { url: string };
+    onProgress?.(100);
+    return body.url;
   }
 
-  const completeToken = await user.getIdToken();
-  const completeRes = await fetch('/api/uploads/video/complete', {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      Authorization: `Bearer ${completeToken}`,
-    },
-    body: JSON.stringify({ uploadId }),
-  });
-
-  if (!completeRes.ok) {
-    const errBody = (await completeRes.json().catch(() => ({}))) as { error?: string };
-    throw new Error(errBody.error || 'Could not finalize video upload.');
-  }
-
-  const body = (await completeRes.json()) as { url: string };
-  onProgress?.(100);
-  return body.url;
+  throw new Error('Could not complete video upload.');
 }
 
 export async function uploadHeroImageFile(user: User, file: File): Promise<string> {
-  const { dataUrl } = await compressWeddingImage(file, 'original', DEFAULT_PHOTO_CROP);
-  const idToken = await user.getIdToken();
-  const uploadResponse = await fetch('/api/uploads', {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      Authorization: `Bearer ${idToken}`,
-    },
-    body: JSON.stringify({ dataUrl }),
-  });
-
-  if (!uploadResponse.ok) {
-    const errBody = (await uploadResponse.json().catch(() => ({}))) as { error?: string };
-    throw new Error(errBody.error || 'Failed to upload hero image.');
-  }
-
-  const { url } = (await uploadResponse.json()) as { url: string };
-  return clampString(url, 512);
+  const { blob } = await compressWeddingImageBlob(file, 'original', DEFAULT_PHOTO_CROP, true);
+  return await uploadImageBlob(user, blob, 'Failed to upload hero image.');
 }
 
 export async function uploadHeroVideoFile(
@@ -816,22 +1041,31 @@ export async function uploadVideoToAlbum(params: {
     onProgress,
     onUpscaleProgress,
   } = params;
-  const { width, height, durationSeconds } = await extractVideoMetadata(file);
-  const url = await uploadVideoBinaryFile(user, file, onProgress);
+  const meta = await extractVideoMetadata(file);
+  const width = Math.min(20000, Math.max(1, Math.round(meta.width || 1280)));
+  const height = Math.min(20000, Math.max(1, Math.round(meta.height || 720)));
+  const durationSeconds = Number.isFinite(meta.durationSeconds)
+    ? Math.min(3600, Math.max(0, Math.round(meta.durationSeconds)))
+    : 0;
 
-  const idToken = await user.getIdToken();
+  const url = await uploadVideoBinaryFile(user, file, onProgress);
 
   let thumbnailUrl = '';
   if (thumbnailDataUrl && thumbnailDataUrl.startsWith('data:image/')) {
     try {
-      const thumbRes = await fetch('/api/uploads', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${idToken}`,
-        },
-        body: JSON.stringify({ dataUrl: thumbnailDataUrl }),
-      });
+      const thumbRes = await fetchWithRetry(
+        '/api/uploads',
+        (idToken) => ({
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${idToken}`,
+          },
+          body: JSON.stringify({ dataUrl: thumbnailDataUrl }),
+        }),
+        user,
+        { maxAttempts: 2, timeoutMs: 25_000 }
+      );
       if (thumbRes.ok) {
         const thumbBody = (await thumbRes.json()) as { url?: string };
         if (typeof thumbBody.url === 'string') {
@@ -852,19 +1086,24 @@ export async function uploadVideoToAlbum(params: {
 
   if (upscaleQuality) {
     onUpscaleProgress?.(5);
-    const upscaled = await requestServerUpscale({
-      user,
-      sourceUrl: url,
-      mediaType: 'video',
-      targetPreset: 'uhd',
-      onProgress: onUpscaleProgress,
-    });
-    upscaledFields = {
-      upscaledUrl: upscaled.url,
-      upscaledWidth: upscaled.width,
-      upscaledHeight: upscaled.height,
-      qualityTier: upscaled.qualityTier,
-    };
+    try {
+      const upscaled = await requestServerUpscale({
+        user,
+        sourceUrl: url,
+        mediaType: 'video',
+        targetPreset: 'uhd',
+        onProgress: onUpscaleProgress,
+      });
+      upscaledFields = {
+        upscaledUrl: upscaled.url,
+        upscaledWidth: Math.min(20000, Math.max(1, Math.round(upscaled.width))),
+        upscaledHeight: Math.min(20000, Math.max(1, Math.round(upscaled.height))),
+        qualityTier: upscaled.qualityTier,
+      };
+    } catch {
+      // Preserve uploaded video if optional post-upload upscaling fails or times out
+      upscaledFields = {};
+    }
   }
 
   const videoId = generateSafeId('video');
@@ -872,31 +1111,33 @@ export async function uploadVideoToAlbum(params: {
   const cleanTags = sanitizeTaggedNames(taggedNames);
 
   try {
-    await setDoc(doc(db, 'photos', videoId), {
-      albumId: ALBUM_ID,
-      imageUrl: clampString(url, 512),
-      caption: clampString(caption, FIELD_LIMITS.CAPTION_MAX),
-      chapter,
-      uploaderUid: user.uid,
-      uploaderName: clampString(user.displayName || 'Wedding Guest', FIELD_LIMITS.NAME_MAX) || 'Wedding Guest',
-      uploaderAvatar: clampString(user.photoURL || '', 512),
-      width,
-      height,
-      isFeatured: false,
-      focalPosition,
-      mediaType: 'video',
-      durationSeconds,
-      ...(thumbnailUrl ? { thumbnailUrl } : {}),
-      ...upscaledFields,
-      taggedNames: cleanTags,
-      status: 'active',
-      commentCount: 0,
-      favoritesCount: 0,
-      lastCommentId: '',
-      activeRemovalRequestId: '',
-      createdAt: serverTimestamp(),
-      updatedAt: serverTimestamp(),
-    });
+    await runFirestoreWithRetry(() =>
+      setDoc(doc(db, 'photos', videoId), {
+        albumId: ALBUM_ID,
+        imageUrl: clampString(url, 512),
+        caption: clampString(caption, FIELD_LIMITS.CAPTION_MAX),
+        chapter,
+        uploaderUid: user.uid,
+        uploaderName: clampString(user.displayName || 'Wedding Guest', FIELD_LIMITS.NAME_MAX) || 'Wedding Guest',
+        uploaderAvatar: clampString(user.photoURL || '', 512),
+        width,
+        height,
+        isFeatured: false,
+        focalPosition,
+        mediaType: 'video',
+        durationSeconds,
+        ...(thumbnailUrl ? { thumbnailUrl } : {}),
+        ...upscaledFields,
+        taggedNames: cleanTags,
+        status: 'active',
+        commentCount: 0,
+        favoritesCount: 0,
+        lastCommentId: '',
+        activeRemovalRequestId: '',
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      })
+    );
     return videoId;
   } catch (error) {
     handleFirestoreError(error, OperationType.CREATE, path);
@@ -1071,6 +1312,7 @@ export async function updateAlbumSettings(params: {
   passcodeEnabled: boolean;
   passcodePlaintext: string;
   existingPasscodeSha256: string;
+  activeTrackId?: string;
   seededHighlights: boolean;
 }): Promise<void> {
   const {
@@ -1083,6 +1325,7 @@ export async function updateAlbumSettings(params: {
     passcodeEnabled,
     passcodePlaintext,
     existingPasscodeSha256,
+    activeTrackId = '',
     seededHighlights,
   } = params;
 
@@ -1101,20 +1344,27 @@ export async function updateAlbumSettings(params: {
     throw new Error('Please enter a reception passcode to enable passcode protection.');
   }
 
+  const cleanActiveTrackId = /^[a-zA-Z0-9_-]{1,128}$/.test(activeTrackId.trim())
+    ? activeTrackId.trim()
+    : '';
+
   const path = `albums/${ALBUM_ID}`;
   try {
-    await setDoc(doc(db, 'albums', ALBUM_ID), {
-      title: cleanTitle,
-      subtitle: cleanSubtitle,
-      coverImageUrl: clampString(coverImageUrl || HERO_COVER_IMAGE, 512),
-      heroMediaType,
-      heroVideoUrl: clampString(heroVideoUrl || '', 512),
-      heroFocalPosition,
-      passcodeEnabled,
-      passcodeSha256: nextHash,
-      seededHighlights,
-      updatedAt: serverTimestamp(),
-    });
+    await runFirestoreWithRetry(() =>
+      setDoc(doc(db, 'albums', ALBUM_ID), {
+        title: cleanTitle,
+        subtitle: cleanSubtitle,
+        coverImageUrl: clampString(coverImageUrl || HERO_COVER_IMAGE, 512),
+        heroMediaType,
+        heroVideoUrl: clampString(heroVideoUrl || '', 512),
+        heroFocalPosition,
+        passcodeEnabled,
+        passcodeSha256: nextHash,
+        activeTrackId: cleanActiveTrackId,
+        seededHighlights,
+        updatedAt: serverTimestamp(),
+      })
+    );
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, path);
   }
@@ -1138,8 +1388,198 @@ export async function updateAlbumHeroMedia(params: {
     passcodeEnabled: album.passcodeEnabled,
     passcodePlaintext: '',
     existingPasscodeSha256: album.passcodeSha256,
+    activeTrackId: album.activeTrackId || '',
     seededHighlights: album.seededHighlights,
   });
+}
+
+export async function setAlbumActiveTrack(params: {
+  album: AlbumRecord;
+  trackId: string;
+}): Promise<void> {
+  const { album, trackId } = params;
+  await updateAlbumSettings({
+    title: album.title,
+    subtitle: album.subtitle,
+    coverImageUrl: album.coverImageUrl,
+    heroMediaType: album.heroMediaType || 'photo',
+    heroVideoUrl: album.heroVideoUrl || '',
+    heroFocalPosition: album.heroFocalPosition || 'top',
+    passcodeEnabled: album.passcodeEnabled,
+    passcodePlaintext: '',
+    existingPasscodeSha256: album.passcodeSha256,
+    activeTrackId: trackId,
+    seededHighlights: album.seededHighlights,
+  });
+}
+
+const MAX_AUDIO_UPLOAD_BYTES = 40 * 1024 * 1024;
+
+function inferAudioContentType(file: File): string {
+  const raw = (file.type || '').split(';')[0].trim().toLowerCase();
+  if (
+    raw === 'audio/mpeg' ||
+    raw === 'audio/mp3' ||
+    raw === 'audio/mp4' ||
+    raw === 'audio/x-m4a' ||
+    raw === 'audio/wav' ||
+    raw === 'audio/x-wav' ||
+    raw === 'audio/ogg' ||
+    raw === 'audio/aac'
+  ) {
+    return raw === 'audio/mp3' ? 'audio/mpeg' : raw;
+  }
+  const lower = file.name.toLowerCase();
+  if (lower.endsWith('.m4a')) return 'audio/mp4';
+  if (lower.endsWith('.wav')) return 'audio/wav';
+  if (lower.endsWith('.ogg')) return 'audio/ogg';
+  if (lower.endsWith('.aac')) return 'audio/aac';
+  return 'audio/mpeg';
+}
+
+export function extractAudioDurationSeconds(file: File): Promise<number> {
+  return new Promise((resolve) => {
+    const audio = document.createElement('audio');
+    const objectUrl = URL.createObjectURL(file);
+    audio.preload = 'metadata';
+
+    const cleanup = () => {
+      audio.onloadedmetadata = null;
+      audio.onerror = null;
+      audio.removeAttribute('src');
+      URL.revokeObjectURL(objectUrl);
+    };
+
+    const timeout = window.setTimeout(() => {
+      cleanup();
+      resolve(0);
+    }, 5000);
+
+    audio.onloadedmetadata = () => {
+      window.clearTimeout(timeout);
+      const raw = Number.isFinite(audio.duration) ? audio.duration : 0;
+      const clamped = Math.min(7200, Math.max(0, Math.round(raw)));
+      cleanup();
+      resolve(clamped);
+    };
+
+    audio.onerror = () => {
+      window.clearTimeout(timeout);
+      cleanup();
+      resolve(0);
+    };
+
+    audio.src = objectUrl;
+  });
+}
+
+export async function uploadSiteAudioTrack(params: {
+  adminUser: User;
+  file: File;
+  title?: string;
+  artist?: string;
+  album: AlbumRecord;
+}): Promise<AudioTrackRecord> {
+  const { adminUser, file, title, artist, album } = params;
+  if (file.size <= 0) {
+    throw new Error('The selected audio file is empty.');
+  }
+  if (file.size > MAX_AUDIO_UPLOAD_BYTES) {
+    throw new Error('Audio files must be 40 MB or smaller.');
+  }
+
+  const contentType = inferAudioContentType(file);
+  const safeHeaderName = file.name.replace(/[^\x20-\x7E]/g, '_') || 'soundtrack.mp3';
+  const durationSeconds = await extractAudioDurationSeconds(file);
+
+  const uploadResponse = await fetchWithRetry(
+    '/api/uploads/audio',
+    (idToken) => ({
+      method: 'POST',
+      headers: {
+        'Content-Type': contentType,
+        'X-Audio-Filename': safeHeaderName,
+        Authorization: `Bearer ${idToken}`,
+      },
+      body: file,
+    }),
+    adminUser,
+    { maxAttempts: 4, timeoutMs: 120_000 }
+  );
+
+  if (!uploadResponse.ok) {
+    const errBody = (await uploadResponse.json().catch(() => ({}))) as { error?: string };
+    throw new Error(errBody.error || 'Failed to upload MP3 audio file.');
+  }
+
+  const body = (await uploadResponse.json()) as { url?: string };
+  const audioUrl = clampString(body.url || '', 512);
+  if (!audioUrl) {
+    throw new Error('Audio upload did not return a playable URL.');
+  }
+
+  const fallbackTitle = file.name.replace(/\.[a-z0-9]+$/i, '').replace(/[_-]+/g, ' ').trim();
+  const cleanTitle = clampString(title || fallbackTitle || 'Wedding Song', FIELD_LIMITS.TITLE_MAX) || 'Wedding Song';
+  const cleanArtist = clampString(artist ?? 'Wedding Soundtrack', FIELD_LIMITS.NAME_MAX);
+  const trackId = generateSafeId('trk');
+  const trackPath = `albums/${ALBUM_ID}/tracks/${trackId}`;
+
+  try {
+    await runFirestoreWithRetry(() =>
+      setDoc(doc(db, 'albums', ALBUM_ID, 'tracks', trackId), {
+        albumId: ALBUM_ID,
+        title: cleanTitle,
+        artist: cleanArtist,
+        audioUrl,
+        durationSeconds,
+        uploadedByUid: adminUser.uid,
+        createdAt: serverTimestamp(),
+      })
+    );
+  } catch (error) {
+    handleFirestoreError(error, OperationType.CREATE, trackPath);
+  }
+
+  try {
+    await setAlbumActiveTrack({ album, trackId });
+  } catch {
+    // Non-fatal: track is already stored and selectable locally
+  }
+
+  return {
+    id: trackId,
+    albumId: ALBUM_ID,
+    title: cleanTitle,
+    artist: cleanArtist,
+    audioUrl,
+    durationSeconds,
+    uploadedByUid: adminUser.uid,
+    createdAtMs: Date.now(),
+  };
+}
+
+export async function deleteSiteAudioTrack(params: {
+  adminUser: User;
+  track: AudioTrackRecord;
+  album: AlbumRecord;
+}): Promise<void> {
+  const { adminUser, track, album } = params;
+  const trackPath = `albums/${ALBUM_ID}/tracks/${track.id}`;
+  try {
+    await deleteDoc(doc(db, 'albums', ALBUM_ID, 'tracks', track.id));
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, trackPath);
+  }
+
+  if (album.activeTrackId === track.id) {
+    try {
+      await setAlbumActiveTrack({ album, trackId: '' });
+    } catch {
+      // Non-fatal
+    }
+  }
+
+  await cleanupServerUpload(adminUser, track.audioUrl);
 }
 
 export async function fetchCommentsForPhoto(photoId: string): Promise<CommentRecord[]> {
@@ -1408,6 +1848,7 @@ export async function publishOfficialHighlights(adminUser: User): Promise<void> 
           : 'top',
       passcodeEnabled: Boolean(existingData?.passcodeEnabled || false),
       passcodeSha256: String(existingData?.passcodeSha256 || ''),
+      activeTrackId: String(existingData?.activeTrackId || ''),
       seededHighlights: true,
       updatedAt: serverTimestamp(),
     });

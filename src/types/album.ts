@@ -196,7 +196,19 @@ export interface AlbumRecord {
   heroFocalPosition?: FocalPosition;
   passcodeEnabled: boolean;
   passcodeSha256: string;
+  activeTrackId?: string;
   seededHighlights: boolean;
+}
+
+export interface AudioTrackRecord {
+  id: string;
+  albumId: string;
+  title: string;
+  artist: string;
+  audioUrl: string;
+  durationSeconds: number;
+  uploadedByUid: string;
+  createdAtMs: number;
 }
 
 export interface GuestbookWishRecord {

@@ -52,6 +52,13 @@
           "pattern": "^$|^[a-f0-9]{64}$",
           "description": "SHA-256 hex digest of the wedding passcode."
         },
+        "activeTrackId": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 128,
+          "pattern": "^$|^[a-zA-Z0-9_\\-]+$",
+          "description": "Default site soundtrack ID (uploaded MP3 track ID or built-in melody key)."
+        },
         "seededHighlights": {
           "type": "boolean",
           "description": "Whether initial official highlights have been published."
@@ -540,12 +547,65 @@
         }
       },
       "required": ["albumId", "authorUid", "authorName", "authorAvatar", "relationship", "message", "createdAt"]
+    },
+    "AudioTrack": {
+      "title": "AudioTrack",
+      "description": "Full MP3 wedding song or background music uploaded by hosts to play across the site.",
+      "type": "object",
+      "properties": {
+        "albumId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64,
+          "pattern": "^elena-marcus-2026$",
+          "description": "Target album identifier."
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120,
+          "description": "Display song title."
+        },
+        "artist": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 80,
+          "description": "Optional artist name or subtitle."
+        },
+        "audioUrl": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 512,
+          "description": "URL path to the uploaded MP3 audio track."
+        },
+        "durationSeconds": {
+          "type": "number",
+          "description": "Track duration in seconds."
+        },
+        "uploadedByUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Firebase Auth UID of the host who uploaded the track."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of track upload."
+        }
+      },
+      "required": ["albumId", "title", "artist", "audioUrl", "durationSeconds", "uploadedByUid", "createdAt"]
     }
   },
   "firestore": {
     "/albums/{albumId}": {
       "schema": { "$ref": "#/entities/Album" },
       "description": "Wedding album metadata and one-time highlight seeding sentinel."
+    },
+    "/albums/{albumId}/tracks/{trackId}": {
+      "schema": { "$ref": "#/entities/AudioTrack" },
+      "description": "Uploaded full MP3 audio music tracks for the wedding soundtrack player."
     },
     "/admins/{adminUid}": {
       "schema": { "$ref": "#/entities/AdminRole" },

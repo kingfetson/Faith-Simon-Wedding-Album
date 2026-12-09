@@ -18,6 +18,7 @@ import {
   ZoomIn,
 } from 'lucide-react';
 import {
+  formatFriendlyError,
   sha256Hex,
   suggestPhotoCaption,
   uploadPhotoToAlbum,
@@ -31,12 +32,16 @@ import {
   type WeddingChapter,
 } from '../types/album';
 import {
+  closeDecodedSource,
   computeCropRect,
   CROP_ASPECT_PRESETS,
+  type DecodedImageSource,
+  decodeImageSource,
   DEFAULT_PHOTO_CROP,
   drawFilteredSourceToCanvas,
   getOrientedDimensions,
   getOrientedSource,
+  getSourceDimensions,
   isPhotoCropped,
   normalizeRotation,
   PHOTO_FILTER_PRESETS,
@@ -101,8 +106,8 @@ interface QueuedVideo {
 
 type QueuedItem = QueuedPhoto | QueuedVideo;
 
-const MAX_PHOTO_BATCH = 10;
-const MAX_VIDEO_BATCH = 4;
+const MAX_PHOTO_BATCH = 20;
+const MAX_VIDEO_BATCH = 20;
 
 function formatVideoTime(seconds: number): string {
   if (!Number.isFinite(seconds) || seconds < 0) return '0:00';
@@ -121,33 +126,36 @@ async function renderCanvasPreview(
   if ((filterId === 'original' || filterIntensity <= 0.01) && !isPhotoCropped(crop)) {
     return '';
   }
-  const bitmap = await createImageBitmap(file);
-  const oriented = getOrientedDimensions(bitmap.width, bitmap.height, crop.rotation || 0);
-  const { sw, sh } = computeCropRect(oriented.width, oriented.height, crop);
-  const maxDim = 640;
-  let width = Math.round(sw);
-  let height = Math.round(sh);
-  if (width > maxDim || height > maxDim) {
-    if (width >= height) {
-      height = Math.round((height * maxDim) / width);
-      width = maxDim;
-    } else {
-      width = Math.round((width * maxDim) / height);
-      height = maxDim;
+  const sourceImage = await decodeImageSource(file);
+  try {
+    const srcDims = getSourceDimensions(sourceImage);
+    const oriented = getOrientedDimensions(srcDims.width, srcDims.height, crop.rotation || 0);
+    const { sw, sh } = computeCropRect(oriented.width, oriented.height, crop);
+    const maxDim = 280;
+    let width = Math.round(sw);
+    let height = Math.round(sh);
+    if (width > maxDim || height > maxDim) {
+      if (width >= height) {
+        height = Math.round((height * maxDim) / width);
+        width = maxDim;
+      } else {
+        width = Math.round((width * maxDim) / height);
+        height = maxDim;
+      }
     }
+    const canvas = document.createElement('canvas');
+    canvas.width = Math.max(1, width);
+    canvas.height = Math.max(1, height);
+    const ctx = canvas.getContext('2d');
+    if (!ctx) {
+      return '';
+    }
+    const source = getOrientedSource(sourceImage, crop.rotation || 0);
+    drawFilteredSourceToCanvas(source, canvas, ctx, filterId, crop, filterIntensity);
+    return canvas.toDataURL('image/jpeg', 0.8);
+  } finally {
+    closeDecodedSource(sourceImage);
   }
-  const canvas = document.createElement('canvas');
-  canvas.width = Math.max(1, width);
-  canvas.height = Math.max(1, height);
-  const ctx = canvas.getContext('2d');
-  if (!ctx) {
-    bitmap.close();
-    return '';
-  }
-  const source = getOrientedSource(bitmap, crop.rotation || 0);
-  drawFilteredSourceToCanvas(source, canvas, ctx, filterId, crop, filterIntensity);
-  bitmap.close();
-  return canvas.toDataURL('image/jpeg', 0.8);
 }
 
 export function UploadModal({
@@ -172,6 +180,7 @@ export function UploadModal({
   const [defaultFilterIntensity, setDefaultFilterIntensity] = useState(1);
   const [comparingOriginal, setComparingOriginal] = useState(false);
   const [submitting, setSubmitting] = useState(false);
+  const [batchProgress, setBatchProgress] = useState<{ done: number; total: number } | null>(null);
   const [suggestingIds, setSuggestingIds] = useState<Record<string, boolean>>({});
   const [error, setError] = useState('');
   const [dragActive, setDragActive] = useState(false);
@@ -183,9 +192,10 @@ export function UploadModal({
   const inputRef = useRef<HTMLInputElement | null>(null);
   const studioCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const coverVideoRef = useRef<HTMLVideoElement | null>(null);
-  const bitmapCacheRef = useRef<Record<string, ImageBitmap>>({});
+  const queueRef = useRef<QueuedItem[]>([]);
+  const bitmapCacheRef = useRef<Record<string, DecodedImageSource>>({});
   const orientedCacheRef = useRef<
-    Record<string, { rotation: PhotoRotationDeg; source: ImageBitmap | HTMLCanvasElement }>
+    Record<string, { rotation: PhotoRotationDeg; source: DecodedImageSource | HTMLCanvasElement }>
   >({});
   const thumbnailTimerRef = useRef<number | null>(null);
   const panDragRef = useRef<{
@@ -200,6 +210,10 @@ export function UploadModal({
     maxOffsetX: number;
     maxOffsetY: number;
   } | null>(null);
+
+  useEffect(() => {
+    queueRef.current = queue;
+  }, [queue]);
 
   useEffect(() => {
     if (open) {
@@ -218,20 +232,12 @@ export function UploadModal({
 
   useEffect(() => {
     return () => {
-      queue.forEach((item) => {
-        if (item.kind === 'photo') {
-          URL.revokeObjectURL(item.originalUrl);
-        } else {
-          URL.revokeObjectURL(item.previewUrl);
-        }
+      queueRef.current.forEach((item) => {
+        URL.revokeObjectURL(item.kind === 'photo' ? item.originalUrl : item.previewUrl);
       });
-    };
-  }, [queue]);
-
-  useEffect(() => {
-    const cache = bitmapCacheRef.current;
-    return () => {
-      Object.values(cache).forEach((bmp) => bmp.close());
+      Object.values(bitmapCacheRef.current).forEach((bmp) => closeDecodedSource(bmp));
+      bitmapCacheRef.current = {};
+      orientedCacheRef.current = {};
       if (thumbnailTimerRef.current !== null) {
         window.clearTimeout(thumbnailTimerRef.current);
       }
@@ -261,12 +267,21 @@ export function UploadModal({
     let cancelled = false;
 
     const drawStudio = async () => {
+      // Keep only the active photo bitmap in GPU memory so 20-item batches stay light
+      for (const cachedId of Object.keys(bitmapCacheRef.current)) {
+        if (cachedId !== activePhotoItem.id) {
+          closeDecodedSource(bitmapCacheRef.current[cachedId]);
+          delete bitmapCacheRef.current[cachedId];
+          delete orientedCacheRef.current[cachedId];
+        }
+      }
+
       let bitmap = bitmapCacheRef.current[activePhotoItem.id];
       if (!bitmap) {
         try {
-          bitmap = await createImageBitmap(activePhotoItem.file);
+          bitmap = await decodeImageSource(activePhotoItem.file);
           if (cancelled) {
-            bitmap.close();
+            closeDecodedSource(bitmap);
             return;
           }
           bitmapCacheRef.current[activePhotoItem.id] = bitmap;
@@ -289,9 +304,10 @@ export function UploadModal({
       const canvas = studioCanvasRef.current;
       if (!canvas || cancelled) return;
 
+      const orientedDims = getSourceDimensions(orientedSource);
       const { targetRatio } = computeCropRect(
-        orientedSource.width,
-        orientedSource.height,
+        orientedDims.width,
+        orientedDims.height,
         activePhotoItem.crop
       );
 
@@ -365,8 +381,11 @@ export function UploadModal({
     setError('');
 
     if (uploadMode === 'photo') {
-      const valid = incoming.filter((f) =>
-        ['image/jpeg', 'image/png', 'image/webp'].includes(f.type)
+      const valid = incoming.filter(
+        (f) =>
+          ['image/jpeg', 'image/jpg', 'image/png', 'image/webp'].includes(
+            (f.type || '').toLowerCase()
+          ) || /\.(jpe?g|png|webp)$/i.test(f.name)
       );
       if (valid.length === 0) {
         setError('Please choose JPEG, PNG, or WebP photographs.');
@@ -380,36 +399,36 @@ export function UploadModal({
         setError(`Up to ${MAX_PHOTO_BATCH} photographs can be queued per batch.`);
       }
 
-      const nextItems: QueuedPhoto[] = await Promise.all(
-        sliced.map(async (file, idx) => {
-          const originalUrl = URL.createObjectURL(file);
-          const filtered =
-            defaultFilter === 'original'
-              ? ''
-              : await renderCanvasPreview(
-                  file,
-                  defaultFilter,
-                  DEFAULT_PHOTO_CROP,
-                  defaultFilterIntensity
-                ).catch(() => '');
-          return {
-            id: `${Date.now()}_${idx}_${Math.random().toString(36).slice(2, 7)}`,
-            kind: 'photo',
-            file,
-            originalUrl,
-            previewUrl: filtered || originalUrl,
-            filterId: defaultFilter,
-            filterIntensity: defaultFilterIntensity,
-            crop: { ...DEFAULT_PHOTO_CROP },
-            focalPosition: 'top',
-            upscaleQuality: true,
-            caption: '',
-            tagsText: '',
-            chapter: defaultChapter,
-            status: 'ready',
-          };
-        })
-      );
+      const nextItems: QueuedPhoto[] = [];
+      for (let idx = 0; idx < sliced.length; idx += 1) {
+        const file = sliced[idx];
+        const originalUrl = URL.createObjectURL(file);
+        const filtered =
+          defaultFilter === 'original'
+            ? ''
+            : await renderCanvasPreview(
+                file,
+                defaultFilter,
+                DEFAULT_PHOTO_CROP,
+                defaultFilterIntensity
+              ).catch(() => '');
+        nextItems.push({
+          id: `${Date.now()}_${idx}_${Math.random().toString(36).slice(2, 7)}`,
+          kind: 'photo',
+          file,
+          originalUrl,
+          previewUrl: filtered || originalUrl,
+          filterId: defaultFilter,
+          filterIntensity: defaultFilterIntensity,
+          crop: { ...DEFAULT_PHOTO_CROP },
+          focalPosition: 'top',
+          upscaleQuality: false,
+          caption: '',
+          tagsText: '',
+          chapter: defaultChapter,
+          status: 'ready',
+        });
+      }
 
       setQueue((prev) => [...prev, ...nextItems]);
       if (nextItems.length > 0) {
@@ -418,10 +437,10 @@ export function UploadModal({
       return;
     }
 
-    // Video mode — accept all sizes without skipping (>50 MB uploads via chunks)
+    // Video mode — accept all sizes without skipping (uploads via 2 MB resilient chunks)
     const validVideos = incoming.filter(
       (f) =>
-        ['video/mp4', 'video/webm', 'video/quicktime'].includes(f.type) ||
+        ['video/mp4', 'video/webm', 'video/quicktime'].includes((f.type || '').toLowerCase()) ||
         /\.(mp4|m4v|webm|mov)$/i.test(f.name)
     );
     if (validVideos.length === 0) {
@@ -461,7 +480,7 @@ export function UploadModal({
   const removeQueueItem = (id: string) => {
     const cachedBmp = bitmapCacheRef.current[id];
     if (cachedBmp) {
-      cachedBmp.close();
+      closeDecodedSource(cachedBmp);
       delete bitmapCacheRef.current[id];
     }
     delete orientedCacheRef.current[id];
@@ -621,9 +640,10 @@ export function UploadModal({
     const canvasRect = canvas.getBoundingClientRect();
     if (canvasRect.width <= 0 || canvasRect.height <= 0) return;
 
+    const bitmapDims = getSourceDimensions(bitmap);
     const oriented = getOrientedDimensions(
-      bitmap.width,
-      bitmap.height,
+      bitmapDims.width,
+      bitmapDims.height,
       activePhotoItem.crop.rotation || 0
     );
     const rect = computeCropRect(oriented.width, oriented.height, activePhotoItem.crop);
@@ -754,13 +774,14 @@ export function UploadModal({
   };
 
   const resetAndClose = () => {
-    Object.values(bitmapCacheRef.current).forEach((bmp) => bmp.close());
+    Object.values(bitmapCacheRef.current).forEach((bmp) => closeDecodedSource(bmp));
     bitmapCacheRef.current = {};
     orientedCacheRef.current = {};
     queue.forEach((i) => {
       URL.revokeObjectURL(i.kind === 'photo' ? i.originalUrl : i.previewUrl);
     });
     setQueue([]);
+    setBatchProgress(null);
     setActivePhotoEditorId(null);
     setActiveVideoEditorId(null);
     setSuggestingIds({});
@@ -794,16 +815,24 @@ export function UploadModal({
 
   const handleSubmitBatch = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!user || queue.length === 0 || submitting) return;
+    const pendingItems = queue.filter((i) => i.status !== 'done');
+    if (!user || pendingItems.length === 0 || submitting) return;
 
     setSubmitting(true);
     setError('');
     let firstUploadedId = '';
+    let completedCount = 0;
     let failedCount = 0;
+    const totalPending = pendingItems.length;
+    setBatchProgress({ done: 0, total: totalPending });
 
-    for (const item of queue) {
-      if (item.status === 'done') continue;
-      updateQueueItem(item.id, { status: 'uploading', errorMsg: undefined });
+    const uploadSingleItem = async (item: QueuedItem) => {
+      updateQueueItem(item.id, {
+        status: 'uploading',
+        stageLabel: item.kind === 'video' ? 'Preparing clip...' : 'Optimizing photo...',
+        progressPct: item.kind === 'video' ? 0 : undefined,
+        errorMsg: undefined,
+      });
       try {
         const parsedTags = item.tagsText
           .split(',')
@@ -843,26 +872,58 @@ export function UploadModal({
                 },
               });
         if (!firstUploadedId) firstUploadedId = uploadedId;
-        updateQueueItem(item.id, { status: 'done' });
+        updateQueueItem(item.id, { status: 'done', stageLabel: undefined });
       } catch (err) {
         failedCount += 1;
         updateQueueItem(item.id, {
           status: 'error',
-          errorMsg: err instanceof Error ? err.message : 'Upload failed',
+          stageLabel: undefined,
+          errorMsg: formatFriendlyError(err, 'Upload failed.'),
         });
+      } finally {
+        completedCount += 1;
+        setBatchProgress({ done: completedCount, total: totalPending });
       }
+    };
+
+    const pendingPhotos = pendingItems.filter((i): i is QueuedPhoto => i.kind === 'photo');
+    const pendingVideos = pendingItems.filter((i): i is QueuedVideo => i.kind === 'video');
+
+    // Upload photos in bounded parallel lanes (3 at a time) so 20-photo batches finish rapidly without choking proxies
+    if (pendingPhotos.length > 0) {
+      let nextIdx = 0;
+      const concurrency = Math.min(3, pendingPhotos.length);
+      await Promise.all(
+        Array.from({ length: concurrency }, async () => {
+          while (nextIdx < pendingPhotos.length) {
+            const current = pendingPhotos[nextIdx];
+            nextIdx += 1;
+            await uploadSingleItem(current);
+          }
+        })
+      );
+    }
+
+    // Upload videos sequentially with chunked streaming + automatic chunk retries
+    for (const videoItem of pendingVideos) {
+      await uploadSingleItem(videoItem);
     }
 
     setSubmitting(false);
+    setBatchProgress(null);
+
     if (failedCount === 0 && firstUploadedId) {
       resetAndClose();
       onUploaded(firstUploadedId);
     } else if (failedCount > 0) {
-      setError(`${failedCount} item(s) failed to upload. You can retry or remove them.`);
+      setError(
+        `${failedCount} item(s) could not finish uploading. Published moments are already saved—click Retry Failed below.`
+      );
     }
   };
 
   const readyTotalCount = queue.filter((i) => i.status !== 'done').length;
+  const failedTotalCount = queue.filter((i) => i.status === 'error').length;
 
   return (
     <div
@@ -1796,10 +1857,14 @@ export function UploadModal({
                 className="px-5 py-2.5 text-sm font-medium bg-[#1B4332] dark:bg-[#2D6A4F] text-white rounded-lg hover:bg-[#143326] dark:hover:bg-[#245740] disabled:opacity-50 disabled:cursor-not-allowed transition-colors whitespace-nowrap shrink-0 tabular-nums"
               >
                 {submitting
-                  ? 'Publishing Batch...'
-                  : readyTotalCount > 1
-                    ? `Publish ${readyTotalCount} Items`
-                    : 'Publish to Album'}
+                  ? batchProgress
+                    ? `Publishing ${batchProgress.done}/${batchProgress.total}...`
+                    : 'Publishing Batch...'
+                  : failedTotalCount > 0 && failedTotalCount === readyTotalCount
+                    ? `Retry ${failedTotalCount} Failed`
+                    : readyTotalCount > 1
+                      ? `Publish ${readyTotalCount} Items`
+                      : 'Publish to Album'}
               </button>
             </div>
           </form>

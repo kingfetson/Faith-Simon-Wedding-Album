@@ -10,11 +10,14 @@ import {
 import {
   Check,
   Copy,
+  Disc3,
   EyeOff,
   Film,
   Image as ImageIcon,
   KeyRound,
+  Loader2,
   Mail,
+  Music,
   Play,
   Printer,
   QrCode,
@@ -33,11 +36,15 @@ import {
   cancelCohostInvite,
   createCohostInvite,
   declineRemovalRequest,
+  deleteSiteAudioTrack,
+  formatFriendlyError,
   grantAdminByUid,
   revokeAdminRole,
+  setAlbumActiveTrack,
   updateAlbumSettings,
   uploadHeroImageFile,
   uploadHeroVideoFile,
+  uploadSiteAudioTrack,
 } from '../services/albumService';
 import {
   BOOTSTRAPPED_ADMIN_EMAIL,
@@ -47,12 +54,14 @@ import {
   HERO_COVER_IMAGE,
   type AdminRoleRecord,
   type AlbumRecord,
+  type AudioTrackRecord,
   type CohostInviteRecord,
   type FocalPosition,
   type HeroMediaType,
   type PhotoRecord,
   type RemovalRequestRecord,
 } from '../types/album';
+import { ambientAudio } from '../utils/ambientAudio';
 import { ResilientImage } from './ResilientImage';
 
 export type HostConsoleTab = 'consent' | 'cohosts' | 'settings' | 'qr';
@@ -63,6 +72,7 @@ interface HostConsoleModalProps {
   adminUser: User | null;
   album: AlbumRecord;
   photos: PhotoRecord[];
+  tracks?: AudioTrackRecord[];
   requests: RemovalRequestRecord[];
   onClose: () => void;
 }
@@ -81,6 +91,7 @@ export function HostConsoleModal({
   adminUser,
   album,
   photos,
+  tracks = [],
   requests,
   onClose,
 }: HostConsoleModalProps) {
@@ -119,8 +130,14 @@ export function HostConsoleModal({
   const [uploadingHeroKind, setUploadingHeroKind] = useState<'photo' | 'video' | null>(null);
   const [heroUploadPct, setHeroUploadPct] = useState(0);
 
+  // Full MP3 wedding soundtrack upload state
+  const [mp3Title, setMp3Title] = useState('');
+  const [mp3Artist, setMp3Artist] = useState('');
+  const [uploadingMp3, setUploadingMp3] = useState(false);
+
   const heroPhotoInputRef = useRef<HTMLInputElement | null>(null);
   const heroVideoInputRef = useRef<HTMLInputElement | null>(null);
+  const mp3AudioInputRef = useRef<HTMLInputElement | null>(null);
 
   // Printable QR Code Data URL
   const [qrDataUrl, setQrDataUrl] = useState('');
@@ -371,6 +388,7 @@ export function HostConsoleModal({
         passcodeEnabled,
         passcodePlaintext,
         existingPasscodeSha256: album.passcodeSha256,
+        activeTrackId: album.activeTrackId || '',
         seededHighlights: album.seededHighlights,
       });
       setPasscodePlaintext('');
@@ -384,7 +402,11 @@ export function HostConsoleModal({
 
   const handleUploadHeroPhoto = async (file: File | undefined) => {
     if (!file || !adminUser || uploadingHeroKind) return;
-    if (!['image/jpeg', 'image/png', 'image/webp'].includes(file.type)) {
+    const isValidPhoto =
+      ['image/jpeg', 'image/jpg', 'image/png', 'image/webp'].includes(
+        (file.type || '').toLowerCase()
+      ) || /\.(jpe?g|png|webp)$/i.test(file.name);
+    if (!isValidPhoto) {
       setError('Please select a JPEG, PNG, or WebP photograph for the hero cover.');
       return;
     }
@@ -405,6 +427,7 @@ export function HostConsoleModal({
         passcodeEnabled,
         passcodePlaintext,
         existingPasscodeSha256: album.passcodeSha256,
+        activeTrackId: album.activeTrackId || '',
         seededHighlights: album.seededHighlights,
       });
       setSettingsSaved(true);
@@ -444,6 +467,7 @@ export function HostConsoleModal({
         passcodeEnabled,
         passcodePlaintext,
         existingPasscodeSha256: album.passcodeSha256,
+        activeTrackId: album.activeTrackId || '',
         seededHighlights: album.seededHighlights,
       });
       setSettingsSaved(true);
@@ -452,6 +476,80 @@ export function HostConsoleModal({
     } finally {
       setUploadingHeroKind(null);
       setHeroUploadPct(0);
+    }
+  };
+
+  const handleUploadSiteMp3 = async (file: File | undefined) => {
+    if (!file || !adminUser || uploadingMp3) return;
+    const isAudio =
+      /^audio\//i.test(file.type || '') ||
+      /\.(mp3|m4a|wav|ogg|aac)$/i.test(file.name);
+    if (!isAudio) {
+      setError('Please choose an MP3, M4A, WAV, or OGG audio file.');
+      return;
+    }
+    setUploadingMp3(true);
+    setError('');
+    try {
+      const created = await uploadSiteAudioTrack({
+        adminUser,
+        file,
+        title: mp3Title.trim() || undefined,
+        artist: mp3Artist.trim() || undefined,
+        album,
+      });
+      setMp3Title('');
+      setMp3Artist('');
+      ambientAudio.setCustomTracks([
+        {
+          id: created.id,
+          title: created.title,
+          subtitle: created.artist || 'Uploaded MP3 Audio',
+          audioUrl: created.audioUrl,
+          durationSeconds: created.durationSeconds,
+        },
+        ...tracks
+          .filter((t) => t.id !== created.id)
+          .map((t) => ({
+            id: t.id,
+            title: t.title,
+            subtitle: t.artist || 'Wedding Soundtrack',
+            audioUrl: t.audioUrl,
+            durationSeconds: t.durationSeconds,
+          })),
+      ]);
+      ambientAudio.setTrack(created.id, true, false);
+    } catch (err) {
+      setError(formatFriendlyError(err, 'Unable to upload MP3 audio track.'));
+    } finally {
+      setUploadingMp3(false);
+    }
+  };
+
+  const handleSetDefaultTrack = async (trackId: string) => {
+    if (busyId) return;
+    setBusyId(`default-${trackId}`);
+    setError('');
+    try {
+      await setAlbumActiveTrack({ album, trackId });
+      ambientAudio.setTrack(trackId, true, false);
+    } catch (err) {
+      setError(formatFriendlyError(err, 'Unable to set default site song.'));
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const handleDeleteSiteTrack = async (track: AudioTrackRecord) => {
+    if (!adminUser || busyId) return;
+    setBusyId(track.id);
+    setError('');
+    try {
+      await deleteSiteAudioTrack({ adminUser, track, album });
+    } catch (err) {
+      setError(formatFriendlyError(err, 'Unable to delete MP3 track.'));
+    } finally {
+      setBusyId(null);
     }
   };
 
@@ -1200,6 +1298,156 @@ export function HostConsoleModal({
                   <p className="text-xs text-[#52525B] dark:text-[#A1A1AA] bg-white dark:bg-[#141416] border border-[#E7E5E0] dark:border-[#27272A] rounded-lg px-4 py-3 leading-relaxed">
                     Hero picture and video will be hidden on the home page, leaving a clean typography welcome header. Click “Save Hero &amp; Album Settings” below to apply.
                   </p>
+                )}
+              </div>
+
+              {/* Wedding Soundtrack (Full MP3 Music) */}
+              <div className="bg-[#FAF9F6] dark:bg-[#1C1C20] border border-[#E7E5E0] dark:border-[#27272A] rounded-xl p-4 sm:p-5 space-y-4">
+                <div className="flex flex-wrap items-start justify-between gap-3">
+                  <div className="flex items-start gap-2.5">
+                    <Music className="w-4 h-4 text-[#1B4332] dark:text-[#74C69D] mt-0.5 shrink-0" aria-hidden="true" />
+                    <div>
+                      <h3 className="text-sm font-semibold text-[#18181B] dark:text-[#F4F4F5]">
+                        Wedding Soundtrack (Full MP3 Music)
+                      </h3>
+                      <p className="text-xs text-[#52525B] dark:text-[#A1A1AA] mt-0.5">
+                        Upload full MP3 songs (up to 40 MB) to play across the site header, slideshows, and reception wall
+                      </p>
+                    </div>
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-12 gap-2.5 items-end">
+                  <div className="sm:col-span-5">
+                    <label
+                      htmlFor="mp3-title-input"
+                      className="block text-[11px] font-medium text-[#52525B] dark:text-[#A1A1AA] mb-1"
+                    >
+                      Song Title (optional)
+                    </label>
+                    <input
+                      id="mp3-title-input"
+                      type="text"
+                      value={mp3Title}
+                      onChange={(e) => setMp3Title(e.target.value.slice(0, FIELD_LIMITS.TITLE_MAX))}
+                      placeholder="e.g. First Dance Song"
+                      className="w-full h-9 rounded-lg border border-[#E7E5E0] dark:border-[#27272A] bg-white dark:bg-[#141416] px-3 text-xs text-[#18181B] dark:text-[#F4F4F5] focus:outline-none focus:border-[#1B4332]"
+                    />
+                  </div>
+                  <div className="sm:col-span-4">
+                    <label
+                      htmlFor="mp3-artist-input"
+                      className="block text-[11px] font-medium text-[#52525B] dark:text-[#A1A1AA] mb-1"
+                    >
+                      Artist (optional)
+                    </label>
+                    <input
+                      id="mp3-artist-input"
+                      type="text"
+                      value={mp3Artist}
+                      onChange={(e) => setMp3Artist(e.target.value.slice(0, FIELD_LIMITS.NAME_MAX))}
+                      placeholder="Artist or Trio"
+                      className="w-full h-9 rounded-lg border border-[#E7E5E0] dark:border-[#27272A] bg-white dark:bg-[#141416] px-3 text-xs text-[#18181B] dark:text-[#F4F4F5] focus:outline-none focus:border-[#1B4332]"
+                    />
+                  </div>
+                  <div className="sm:col-span-3">
+                    <input
+                      ref={mp3AudioInputRef}
+                      type="file"
+                      accept=".mp3,audio/mpeg,audio/mp3,audio/mp4,audio/x-m4a,audio/wav,audio/ogg,audio/aac"
+                      onChange={(e) => {
+                        void handleUploadSiteMp3(e.target.files?.[0]);
+                        e.target.value = '';
+                      }}
+                      className="hidden"
+                    />
+                    <button
+                      type="button"
+                      disabled={uploadingMp3}
+                      onClick={() => mp3AudioInputRef.current?.click()}
+                      className="w-full h-9 px-3 rounded-lg bg-[#1B4332] dark:bg-[#2D6A4F] text-white hover:bg-[#143326] dark:hover:bg-[#245740] text-xs font-medium disabled:opacity-50 inline-flex items-center justify-center gap-1.5 whitespace-nowrap"
+                    >
+                      {uploadingMp3 ? (
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" aria-hidden="true" />
+                      ) : (
+                        <Upload className="w-3.5 h-3.5" aria-hidden="true" />
+                      )}
+                      {uploadingMp3 ? 'Uploading...' : 'Insert MP3'}
+                    </button>
+                  </div>
+                </div>
+
+                {tracks.length === 0 ? (
+                  <p className="text-xs text-[#71717A] dark:text-[#A1A1AA] bg-white dark:bg-[#141416] border border-dashed border-[#E7E5E0] dark:border-[#27272A] rounded-lg px-3.5 py-2.5">
+                    No MP3 songs uploaded yet. Guests currently hear the built-in felt piano &amp; harp melodies until you insert an MP3 track.
+                  </p>
+                ) : (
+                  <ul className="divide-y divide-[#E7E5E0] dark:divide-[#27272A] border border-[#E7E5E0] dark:border-[#27272A] rounded-xl bg-white dark:bg-[#141416] px-3.5">
+                    {tracks.map((trk) => {
+                      const isDefault = album.activeTrackId === trk.id;
+                      const mins = Math.floor((trk.durationSeconds || 0) / 60);
+                      const secs = Math.round((trk.durationSeconds || 0) % 60);
+                      const durationLabel =
+                        trk.durationSeconds > 0
+                          ? `${mins}:${String(secs).padStart(2, '0')}`
+                          : 'MP3 Audio';
+                      return (
+                        <li
+                          key={trk.id}
+                          className="py-2.5 flex flex-wrap items-center justify-between gap-2.5 text-xs"
+                        >
+                          <div className="min-w-0 flex items-center gap-2.5">
+                            <Disc3
+                              className="w-4 h-4 text-[#1B4332] dark:text-[#74C69D] shrink-0"
+                              aria-hidden="true"
+                            />
+                            <div className="min-w-0">
+                              <p className="font-medium text-[#18181B] dark:text-[#F4F4F5] truncate">
+                                {trk.title}
+                              </p>
+                              <p className="text-[11px] text-[#71717A] dark:text-[#A1A1AA] truncate tabular-nums">
+                                {trk.artist || 'Wedding Soundtrack'} · {durationLabel}
+                              </p>
+                            </div>
+                          </div>
+
+                          <div className="flex items-center gap-1.5 shrink-0">
+                            <button
+                              type="button"
+                              onClick={() => ambientAudio.setTrack(trk.id, true)}
+                              className="h-7 px-2.5 rounded-lg border border-[#E7E5E0] dark:border-[#27272A] bg-[#FAF9F6] dark:bg-[#1C1C20] text-[#18181B] dark:text-[#F4F4F5] hover:border-[#1B4332] dark:hover:border-[#74C69D] inline-flex items-center gap-1"
+                            >
+                              <Play className="w-3 h-3 fill-current" aria-hidden="true" />
+                              Play
+                            </button>
+
+                            <button
+                              type="button"
+                              disabled={isDefault || busyId === `default-${trk.id}`}
+                              onClick={() => void handleSetDefaultTrack(trk.id)}
+                              className={`h-7 px-2.5 rounded-lg text-[11px] font-medium transition-colors ${
+                                isDefault
+                                  ? 'bg-[#1B4332] dark:bg-[#2D6A4F] text-white'
+                                  : 'border border-[#E7E5E0] dark:border-[#27272A] text-[#52525B] dark:text-[#A1A1AA] hover:text-[#18181B] dark:hover:text-[#F4F4F5]'
+                              }`}
+                            >
+                              {isDefault ? 'Default Song' : 'Set Default'}
+                            </button>
+
+                            <button
+                              type="button"
+                              disabled={busyId === trk.id}
+                              onClick={() => void handleDeleteSiteTrack(trk)}
+                              aria-label={`Delete ${trk.title}`}
+                              className="w-7 h-7 rounded-lg flex items-center justify-center text-[#991B1B] dark:text-[#FCA5A5] hover:bg-[#FEF2F2] dark:hover:bg-[#450A0A]/40 disabled:opacity-40"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" aria-hidden="true" />
+                            </button>
+                          </div>
+                        </li>
+                      );
+                    })}
+                  </ul>
                 )}
               </div>
 

@@ -96,6 +96,7 @@ import {
   STORYBOOK_CHAPTER_META,
   STORYBOOK_CHAPTER_ORDER,
   type AlbumRecord,
+  type AudioTrackRecord,
   type FocalPosition,
   type GalleryFrameStyle,
   type GuestbookWishRecord,
@@ -129,6 +130,7 @@ const DEFAULT_ALBUM: AlbumRecord = {
   heroFocalPosition: 'top',
   passcodeEnabled: false,
   passcodeSha256: '',
+  activeTrackId: '',
   seededHighlights: false,
 };
 
@@ -191,6 +193,7 @@ export default function App() {
   const [authError, setAuthError] = useState('');
 
   const [album, setAlbum] = useState<AlbumRecord>(DEFAULT_ALBUM);
+  const [audioTracks, setAudioTracks] = useState<AudioTrackRecord[]>([]);
   const [livePhotos, setLivePhotos] = useState<PhotoRecord[]>([]);
   const [publishingHighlights, setPublishingHighlights] = useState(false);
   const [removalRequests, setRemovalRequests] = useState<RemovalRequestRecord[]>([]);
@@ -315,6 +318,7 @@ export default function App() {
       if (!currentUser) {
         setIsAdmin(false);
         setAlbum(DEFAULT_ALBUM);
+        setAudioTracks([]);
         setLivePhotos([]);
         setRemovalRequests([]);
         setWishes([]);
@@ -361,6 +365,7 @@ export default function App() {
             : 'top';
         const nextPasscodeEnabled = Boolean(d.passcodeEnabled);
         const nextPasscodeSha = String(d.passcodeSha256 || '');
+        const nextActiveTrackId = String(d.activeTrackId || '');
         const nextSeeded = Boolean(d.seededHighlights);
 
         setAlbum({
@@ -373,6 +378,7 @@ export default function App() {
           heroFocalPosition: nextHeroFocal,
           passcodeEnabled: nextPasscodeEnabled,
           passcodeSha256: nextPasscodeSha,
+          activeTrackId: nextActiveTrackId,
           seededHighlights: nextSeeded,
         });
 
@@ -392,6 +398,7 @@ export default function App() {
             passcodeEnabled: nextPasscodeEnabled,
             passcodePlaintext: '',
             existingPasscodeSha256: nextPasscodeSha,
+            activeTrackId: nextActiveTrackId,
             seededHighlights: nextSeeded,
           }).catch(() => {
             migratedLegacyTitleRef.current = false;
@@ -404,6 +411,56 @@ export default function App() {
     );
     return unsubscribe;
   }, [authReady, user, isAdmin]);
+
+  // Subscribe to host-uploaded MP3 site audio tracks and sync with soundtrack player
+  useEffect(() => {
+    if (!authReady || !user) return;
+    const path = `albums/${ALBUM_ID}/tracks`;
+    const tracksQuery = query(
+      collection(db, 'albums', ALBUM_ID, 'tracks'),
+      orderBy('createdAt', 'desc'),
+      limit(20)
+    );
+    const unsubscribe = onSnapshot(
+      tracksQuery,
+      (snapshot) => {
+        const items: AudioTrackRecord[] = snapshot.docs.map((docSnap) => {
+          const d = docSnap.data();
+          return {
+            id: docSnap.id,
+            albumId: String(d.albumId || ALBUM_ID),
+            title: String(d.title || 'Wedding Song'),
+            artist: String(d.artist || ''),
+            audioUrl: String(d.audioUrl || ''),
+            durationSeconds: typeof d.durationSeconds === 'number' ? d.durationSeconds : 0,
+            uploadedByUid: String(d.uploadedByUid || ''),
+            createdAtMs: d.createdAt?.toMillis ? d.createdAt.toMillis() : Date.now(),
+          };
+        });
+        setAudioTracks(items);
+      },
+      (error) => {
+        handleFirestoreError(error, OperationType.LIST, path);
+      }
+    );
+    return unsubscribe;
+  }, [authReady, user]);
+
+  useEffect(() => {
+    ambientAudio.setCustomTracks(
+      audioTracks.map((t) => ({
+        id: t.id,
+        title: t.title,
+        subtitle: t.artist || 'Wedding Soundtrack',
+        audioUrl: t.audioUrl,
+        durationSeconds: t.durationSeconds,
+      }))
+    );
+  }, [audioTracks]);
+
+  useEffect(() => {
+    ambientAudio.setDefaultTrackId(album.activeTrackId || '');
+  }, [album.activeTrackId]);
 
   // Real-time photo gallery subscription
   useEffect(() => {
@@ -904,7 +961,12 @@ export default function App() {
           </nav>
 
           <div className="flex items-center gap-2 sm:gap-2.5 shrink-0">
-            <HeaderMusicPlayer />
+            <HeaderMusicPlayer
+              user={user}
+              isAdmin={isAdmin}
+              album={album}
+              tracks={audioTracks}
+            />
 
             {user ? (
               <button
@@ -2413,6 +2475,7 @@ export default function App() {
         adminUser={user}
         album={album}
         photos={allPhotos}
+        tracks={audioTracks}
         requests={removalRequests}
         onClose={() => setShowHostConsole(false)}
       />

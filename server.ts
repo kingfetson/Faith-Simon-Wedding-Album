@@ -27,10 +27,11 @@ const UPLOADS_DIR = path.resolve(process.cwd(), 'uploads');
 const ASSETS_IMAGES_DIR = path.resolve(process.cwd(), 'src', 'assets', 'images');
 fs.mkdirSync(UPLOADS_DIR, { recursive: true });
 
-const SAFE_FILENAME_RE = /^[a-zA-Z0-9_-]+\.(jpg|jpeg|png|webp|mp4|webm|mov)$/;
+const SAFE_FILENAME_RE = /^[a-zA-Z0-9_-]+\.(jpg|jpeg|png|webp|mp4|webm|mov|mp3|m4a|wav|ogg|aac)$/;
 const SAFE_ASSET_RE = /^[a-zA-Z0-9_-]+\.(jpg|jpeg|png|webp)$/;
 const DATA_URL_RE = /^data:image\/(jpeg|png|webp);base64,([A-Za-z0-9+/=]+)$/;
 const MAX_UPLOAD_BYTES = 25 * 1024 * 1024;
+const MAX_AUDIO_BYTES = 40 * 1024 * 1024;
 const MAX_CAPTION_BYTES = 5 * 1024 * 1024;
 const MAX_VIDEO_BYTES = 2 * 1024 * 1024 * 1024; // 2 GB safety ceiling
 const MAX_VIDEO_CHUNK_BYTES = 8 * 1024 * 1024;
@@ -39,19 +40,68 @@ const VIDEO_CONTENT_TYPE_MAP: Record<string, string> = {
   'video/webm': 'webm',
   'video/quicktime': 'mov',
 };
+const AUDIO_CONTENT_TYPE_MAP: Record<string, string> = {
+  'audio/mpeg': 'mp3',
+  'audio/mp3': 'mp3',
+  'audio/x-mpeg': 'mp3',
+  'audio/x-mpeg-3': 'mp3',
+  'audio/mp4': 'm4a',
+  'audio/x-m4a': 'm4a',
+  'audio/m4a': 'm4a',
+  'audio/aac': 'aac',
+  'audio/wav': 'wav',
+  'audio/x-wav': 'wav',
+  'audio/ogg': 'ogg',
+};
 
 interface ChunkUploadSession {
+  uploadId: string;
   uid: string;
   ext: string;
   tempPath: string;
+  metaPath: string;
   finalFilename: string;
   totalBytes: number;
-  receivedBytes: number;
-  nextChunkIndex: number;
+  receivedChunks: Record<string, number>;
   createdAt: number;
 }
 
 const chunkUploadSessions = new Map<string, ChunkUploadSession>();
+
+function computeSessionReceivedBytes(session: ChunkUploadSession): number {
+  return Object.values(session.receivedChunks).reduce((sum, n) => sum + n, 0);
+}
+
+async function persistSessionMeta(session: ChunkUploadSession): Promise<void> {
+  try {
+    await fs.promises.writeFile(session.metaPath, JSON.stringify(session), 'utf8');
+  } catch {
+    // Non-fatal metadata mirror
+  }
+}
+
+async function loadChunkSession(uploadId: string): Promise<ChunkUploadSession | null> {
+  const existing = chunkUploadSessions.get(uploadId);
+  if (existing) return existing;
+  if (!/^[a-zA-Z0-9_-]+$/.test(uploadId)) return null;
+  const metaPath = path.join(UPLOADS_DIR, `.part_${uploadId}.meta.json`);
+  try {
+    const raw = await fs.promises.readFile(metaPath, 'utf8');
+    const parsed = JSON.parse(raw) as ChunkUploadSession;
+    if (
+      parsed &&
+      parsed.uploadId === uploadId &&
+      typeof parsed.tempPath === 'string' &&
+      fs.existsSync(parsed.tempPath)
+    ) {
+      chunkUploadSessions.set(uploadId, parsed);
+      return parsed;
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
 
 interface UpscaleJob {
   id: string;
@@ -70,6 +120,28 @@ interface UpscaleJob {
 }
 
 const upscaleJobs = new Map<string, UpscaleJob>();
+
+// Bound concurrent heavy CPU image/video processing to prevent OOM on large batches
+let activeUpscaleWorkers = 0;
+const upscaleWaitQueue: Array<() => void> = [];
+const MAX_CONCURRENT_UPSCALES = 2;
+
+async function acquireUpscaleSlot(): Promise<void> {
+  if (activeUpscaleWorkers < MAX_CONCURRENT_UPSCALES) {
+    activeUpscaleWorkers += 1;
+    return;
+  }
+  await new Promise<void>((resolve) => {
+    upscaleWaitQueue.push(resolve);
+  });
+  activeUpscaleWorkers += 1;
+}
+
+function releaseUpscaleSlot(): void {
+  activeUpscaleWorkers = Math.max(0, activeUpscaleWorkers - 1);
+  const next = upscaleWaitQueue.shift();
+  if (next) next();
+}
 
 function pruneStaleUpscaleJobs() {
   const cutoff = Date.now() - 2 * 60 * 60 * 1000;
@@ -106,11 +178,12 @@ function parseFfmpegTimeSeconds(line: string): number | null {
 }
 
 function pruneStaleUploadSessions() {
-  const cutoff = Date.now() - 2 * 60 * 60 * 1000;
+  const cutoff = Date.now() - 4 * 60 * 60 * 1000;
   for (const [id, session] of chunkUploadSessions.entries()) {
     if (session.createdAt < cutoff) {
       chunkUploadSessions.delete(id);
       fs.promises.unlink(session.tempPath).catch(() => {});
+      fs.promises.unlink(session.metaPath).catch(() => {});
     }
   }
 }
@@ -160,6 +233,111 @@ async function startServer() {
   const app = express();
   app.use(express.json({ limit: '35mb' }));
 
+  app.post(
+    '/api/uploads/binary',
+    express.raw({
+      type: ['image/jpeg', 'image/jpg', 'image/png', 'image/webp'],
+      limit: MAX_UPLOAD_BYTES,
+    }),
+    async (req, res) => {
+      const user = await verifyBearerUser(req);
+      if (!user) {
+        res.status(401).json({ error: 'Authentication with a verified Google account is required.' });
+        return;
+      }
+
+      if (!Buffer.isBuffer(req.body) || req.body.length === 0) {
+        res.status(400).json({ error: 'Invalid or empty image file.' });
+        return;
+      }
+
+      if (req.body.length > MAX_UPLOAD_BYTES) {
+        res.status(413).json({ error: 'Image exceeds 25 MB upload limit.' });
+        return;
+      }
+
+      const rawType = String(req.headers['content-type'] || '')
+        .split(';')[0]
+        .trim()
+        .toLowerCase();
+      const ext =
+        rawType === 'image/png'
+          ? 'png'
+          : rawType === 'image/webp'
+            ? 'webp'
+            : 'jpg';
+
+      const filename = `${Date.now()}_${crypto.randomBytes(8).toString('hex')}.${ext}`;
+      const targetPath = path.join(UPLOADS_DIR, filename);
+      await fs.promises.writeFile(targetPath, req.body);
+
+      res.status(201).json({ url: `/api/uploads/${filename}` });
+    }
+  );
+
+  app.post(
+    '/api/uploads/audio',
+    express.raw({
+      type: [
+        'audio/mpeg',
+        'audio/mp3',
+        'audio/x-mpeg',
+        'audio/x-mpeg-3',
+        'audio/mp4',
+        'audio/x-m4a',
+        'audio/m4a',
+        'audio/aac',
+        'audio/wav',
+        'audio/x-wav',
+        'audio/ogg',
+        'application/octet-stream',
+      ],
+      limit: MAX_AUDIO_BYTES,
+    }),
+    async (req, res) => {
+      const user = await verifyBearerUser(req);
+      if (!user) {
+        res.status(401).json({ error: 'Authentication with a verified Google account is required.' });
+        return;
+      }
+
+      if (!Buffer.isBuffer(req.body) || req.body.length === 0) {
+        res.status(400).json({ error: 'Invalid or empty audio file.' });
+        return;
+      }
+
+      if (req.body.length > MAX_AUDIO_BYTES) {
+        res.status(413).json({ error: 'Audio file exceeds 40 MB upload limit.' });
+        return;
+      }
+
+      const rawType = String(req.headers['content-type'] || '')
+        .split(';')[0]
+        .trim()
+        .toLowerCase();
+      const hintName = String(req.headers['x-audio-filename'] || '').trim().toLowerCase();
+      let ext = AUDIO_CONTENT_TYPE_MAP[rawType];
+      if (!ext) {
+        if (hintName.endsWith('.mp3')) ext = 'mp3';
+        else if (hintName.endsWith('.m4a')) ext = 'm4a';
+        else if (hintName.endsWith('.aac')) ext = 'aac';
+        else if (hintName.endsWith('.wav')) ext = 'wav';
+        else if (hintName.endsWith('.ogg')) ext = 'ogg';
+      }
+
+      if (!ext) {
+        res.status(400).json({ error: 'Please upload an MP3, M4A, AAC, WAV, or OGG audio file.' });
+        return;
+      }
+
+      const filename = `aud_${Date.now()}_${crypto.randomBytes(8).toString('hex')}.${ext}`;
+      const targetPath = path.join(UPLOADS_DIR, filename);
+      await fs.promises.writeFile(targetPath, req.body);
+
+      res.status(201).json({ url: `/api/uploads/${filename}` });
+    }
+  );
+
   app.post('/api/uploads', async (req, res) => {
     const user = await verifyBearerUser(req);
     if (!user) {
@@ -188,7 +366,7 @@ async function startServer() {
 
     const filename = `${Date.now()}_${crypto.randomBytes(8).toString('hex')}.${ext}`;
     const targetPath = path.join(UPLOADS_DIR, filename);
-    fs.writeFileSync(targetPath, buffer);
+    await fs.promises.writeFile(targetPath, buffer);
 
     res.status(201).json({ url: `/api/uploads/${filename}` });
   });
@@ -222,18 +400,22 @@ async function startServer() {
     const uploadId = `vid_${Date.now()}_${crypto.randomBytes(8).toString('hex')}`;
     const finalFilename = `${Date.now()}_${crypto.randomBytes(8).toString('hex')}.${ext}`;
     const tempPath = path.join(UPLOADS_DIR, `.part_${uploadId}`);
-    fs.writeFileSync(tempPath, Buffer.alloc(0));
+    const metaPath = path.join(UPLOADS_DIR, `.part_${uploadId}.meta.json`);
+    await fs.promises.writeFile(tempPath, Buffer.alloc(0));
 
-    chunkUploadSessions.set(uploadId, {
+    const session: ChunkUploadSession = {
+      uploadId,
       uid: user.uid,
       ext,
       tempPath,
+      metaPath,
       finalFilename,
       totalBytes,
-      receivedBytes: 0,
-      nextChunkIndex: 0,
+      receivedChunks: {},
       createdAt: Date.now(),
-    });
+    };
+    chunkUploadSessions.set(uploadId, session);
+    await persistSessionMeta(session);
 
     res.status(201).json({ uploadId });
   });
@@ -253,14 +435,15 @@ async function startServer() {
 
       const uploadId = String(req.headers['x-upload-id'] || '').trim();
       const chunkIndex = Number(req.headers['x-chunk-index']);
-      const session = chunkUploadSessions.get(uploadId);
+      const chunkOffsetHeader = Number(req.headers['x-chunk-offset']);
+      const session = await loadChunkSession(uploadId);
       if (!session || session.uid !== user.uid) {
         res.status(404).json({ error: 'Upload session not found.' });
         return;
       }
 
-      if (!Number.isInteger(chunkIndex) || chunkIndex !== session.nextChunkIndex) {
-        res.status(409).json({ error: 'Out-of-order video chunk.' });
+      if (!Number.isInteger(chunkIndex) || chunkIndex < 0) {
+        res.status(400).json({ error: 'Invalid video chunk index.' });
         return;
       }
 
@@ -269,16 +452,33 @@ async function startServer() {
         return;
       }
 
-      if (session.receivedBytes + req.body.length > session.totalBytes) {
+      const chunkKey = String(chunkIndex);
+      if (session.receivedChunks[chunkKey] === req.body.length) {
+        res.json({ receivedBytes: computeSessionReceivedBytes(session), duplicate: true });
+        return;
+      }
+
+      const writeOffset =
+        Number.isInteger(chunkOffsetHeader) && chunkOffsetHeader >= 0
+          ? chunkOffsetHeader
+          : computeSessionReceivedBytes(session);
+
+      if (writeOffset + req.body.length > session.totalBytes) {
         res.status(413).json({ error: 'Uploaded data exceeds declared video size.' });
         return;
       }
 
-      await fs.promises.appendFile(session.tempPath, req.body);
-      session.receivedBytes += req.body.length;
-      session.nextChunkIndex += 1;
+      const handle = await fs.promises.open(session.tempPath, 'r+');
+      try {
+        await handle.write(req.body, 0, req.body.length, writeOffset);
+      } finally {
+        await handle.close();
+      }
 
-      res.json({ receivedBytes: session.receivedBytes });
+      session.receivedChunks[chunkKey] = req.body.length;
+      await persistSessionMeta(session);
+
+      res.json({ receivedBytes: computeSessionReceivedBytes(session) });
     }
   );
 
@@ -291,19 +491,22 @@ async function startServer() {
 
     const body = req.body as { uploadId?: unknown };
     const uploadId = typeof body?.uploadId === 'string' ? body.uploadId.trim() : '';
-    const session = chunkUploadSessions.get(uploadId);
+    const session = await loadChunkSession(uploadId);
     if (!session || session.uid !== user.uid) {
       res.status(404).json({ error: 'Upload session not found.' });
       return;
     }
 
-    if (session.receivedBytes <= 0 || session.receivedBytes !== session.totalBytes) {
+    const receivedBytes = computeSessionReceivedBytes(session);
+    const stat = await fs.promises.stat(session.tempPath).catch(() => null);
+    if (!stat || receivedBytes !== session.totalBytes || stat.size !== session.totalBytes) {
       res.status(400).json({ error: 'Video upload is incomplete.' });
       return;
     }
 
     const targetPath = path.join(UPLOADS_DIR, session.finalFilename);
     await fs.promises.rename(session.tempPath, targetPath);
+    fs.promises.unlink(session.metaPath).catch(() => {});
     chunkUploadSessions.delete(uploadId);
 
     res.status(201).json({ url: `/api/uploads/${session.finalFilename}` });
@@ -395,6 +598,7 @@ async function startServer() {
     }
 
     res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+    res.setHeader('Accept-Ranges', 'bytes');
     if (req.query.download === '1') {
       res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
     }
@@ -448,6 +652,7 @@ async function startServer() {
     }
 
     if (mediaType === 'photo') {
+      await acquireUpscaleSlot();
       try {
         const orientedBuffer = await sharp(sourcePath).rotate().toBuffer();
         const meta = await sharp(orientedBuffer).metadata();
@@ -514,6 +719,8 @@ async function startServer() {
         res.status(500).json({
           error: err instanceof Error ? err.message : 'Unable to upscale photograph.',
         });
+      } finally {
+        releaseUpscaleSlot();
       }
       return;
     }
@@ -841,6 +1048,9 @@ async function startServer() {
   });
 
   const httpServer = http.createServer(app);
+  httpServer.requestTimeout = 0;
+  httpServer.headersTimeout = 120_000;
+  httpServer.keepAliveTimeout = 65_000;
 
   if (process.env.NODE_ENV === 'production') {
     const distDir = path.resolve(process.cwd(), 'dist');

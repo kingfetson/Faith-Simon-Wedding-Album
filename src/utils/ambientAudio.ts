@@ -1,5 +1,6 @@
-// Romantic Web Audio wedding soundtrack synthesizer with multi-track support,
-// volume/mute controls, and source-aware coordination across header & slideshow modes.
+// Dual-engine romantic wedding soundtrack controller:
+// plays host-uploaded full MP3 audio tracks via HTMLAudioElement OR
+// built-in multi-track Web Audio wedding melodies with volume, mute, seek, and video auto-ducking.
 
 export type RomanticTrackId = 'golden_aisle' | 'candlelight_waltz' | 'moonlit_vows';
 export type AudioSource = 'header' | 'lightbox' | 'wall' | 'slideshow';
@@ -13,6 +14,14 @@ export interface RomanticTrack {
   chords: number[][];
   pattern: number[];
   cutoffHz: number;
+}
+
+export interface CustomAudioTrack {
+  id: string;
+  title: string;
+  subtitle: string;
+  audioUrl: string;
+  durationSeconds: number;
 }
 
 export const ROMANTIC_TRACKS: RomanticTrack[] = [
@@ -71,18 +80,25 @@ export interface AmbientAudioState {
   headerPlaying: boolean;
   muted: boolean;
   volume: number;
-  trackId: RomanticTrackId;
+  trackId: string;
+  trackTitle: string;
+  trackSubtitle: string;
+  isCustomMp3: boolean;
+  currentTimeSec: number;
+  durationSec: number;
+  customTracks: CustomAudioTrack[];
+  audioError: string;
   suppressed: boolean;
 }
 
-function loadSavedTrackId(): RomanticTrackId {
+function isBuiltInTrackId(id: string): id is RomanticTrackId {
+  return id === 'golden_aisle' || id === 'candlelight_waltz' || id === 'moonlit_vows';
+}
+
+function loadSavedTrackId(): string {
   try {
     const saved = localStorage.getItem(TRACK_STORAGE_KEY);
-    if (
-      saved === 'golden_aisle' ||
-      saved === 'candlelight_waltz' ||
-      saved === 'moonlit_vows'
-    ) {
+    if (saved && /^[a-zA-Z0-9_-]{1,128}$/.test(saved)) {
       return saved;
     }
   } catch {
@@ -100,7 +116,7 @@ function loadSavedVolume(): number {
   } catch {
     // Ignore storage failures
   }
-  return 0.65;
+  return 0.72;
 }
 
 class AmbientAudioPlayer {
@@ -110,11 +126,21 @@ class AmbientAudioPlayer {
   private stepTimerId: number | null = null;
   private stepCount = 0;
 
+  private htmlAudio: HTMLAudioElement | null = null;
+  private loadedAudioUrl = '';
+  private currentTimeSec = 0;
+  private durationSec = 0;
+  private audioError = '';
+
   private activeSources = new Set<AudioSource>();
   private suppressionKeys = new Set<string>();
   private muted = false;
   private volume = loadSavedVolume();
-  private trackId: RomanticTrackId = loadSavedTrackId();
+  private trackId: string = loadSavedTrackId();
+  private customTracks: CustomAudioTrack[] = [];
+  private defaultTrackId = '';
+  private lastSeenDefaultTrackId = '';
+  private hasUserManualChoice = false;
 
   private listeners = new Set<() => void>();
   private cachedSnapshot: AmbientAudioState;
@@ -123,13 +149,61 @@ class AmbientAudioPlayer {
     this.cachedSnapshot = this.buildSnapshot();
   }
 
+  private getCustomTrackById(id: string): CustomAudioTrack | null {
+    return this.customTracks.find((t) => t.id === id) || null;
+  }
+
+  private getBuiltInTrackById(id: string): RomanticTrack {
+    return ROMANTIC_TRACKS.find((t) => t.id === id) || ROMANTIC_TRACKS[0];
+  }
+
+  private isTrackAvailable(id: string): boolean {
+    if (!id) return false;
+    return isBuiltInTrackId(id) || Boolean(this.getCustomTrackById(id));
+  }
+
+  private resolveCurrentMetadata(): {
+    title: string;
+    subtitle: string;
+    isCustomMp3: boolean;
+    fallbackDuration: number;
+  } {
+    const custom = this.getCustomTrackById(this.trackId);
+    if (custom) {
+      return {
+        title: custom.title,
+        subtitle: custom.subtitle || 'Uploaded MP3 Audio',
+        isCustomMp3: true,
+        fallbackDuration: custom.durationSeconds || 0,
+      };
+    }
+    const builtIn = this.getBuiltInTrackById(this.trackId);
+    return {
+      title: builtIn.title,
+      subtitle: builtIn.subtitle,
+      isCustomMp3: false,
+      fallbackDuration: 0,
+    };
+  }
+
   private buildSnapshot(): AmbientAudioState {
+    const meta = this.resolveCurrentMetadata();
+    const resolvedDuration = meta.isCustomMp3
+      ? this.durationSec || meta.fallbackDuration
+      : 0;
     return {
       playing: this.activeSources.size > 0 && !this.muted && this.suppressionKeys.size === 0,
       headerPlaying: this.activeSources.has('header'),
       muted: this.muted,
       volume: this.volume,
       trackId: this.trackId,
+      trackTitle: meta.title,
+      trackSubtitle: meta.subtitle,
+      isCustomMp3: meta.isCustomMp3,
+      currentTimeSec: meta.isCustomMp3 ? this.currentTimeSec : 0,
+      durationSec: resolvedDuration,
+      customTracks: this.customTracks,
+      audioError: this.audioError,
       suppressed: this.suppressionKeys.size > 0,
     };
   }
@@ -151,7 +225,66 @@ class AmbientAudioPlayer {
   };
 
   getCurrentTrack(): RomanticTrack {
-    return ROMANTIC_TRACKS.find((t) => t.id === this.trackId) || ROMANTIC_TRACKS[0];
+    return this.getBuiltInTrackById(this.trackId);
+  }
+
+  private ensureHtmlAudio(): HTMLAudioElement | null {
+    if (typeof window === 'undefined') return null;
+    if (!this.htmlAudio) {
+      const audio = new Audio();
+      audio.preload = 'auto';
+
+      audio.addEventListener('loadedmetadata', () => {
+        const nextDur = Number.isFinite(audio.duration) ? Math.round(audio.duration) : 0;
+        this.durationSec = Math.max(0, nextDur);
+        this.audioError = '';
+        this.emit();
+      });
+
+      audio.addEventListener('timeupdate', () => {
+        const nextTime = Math.max(0, Math.floor(audio.currentTime || 0));
+        const nextDur = Number.isFinite(audio.duration) ? Math.round(audio.duration) : this.durationSec;
+        if (nextTime !== this.currentTimeSec || nextDur !== this.durationSec) {
+          this.currentTimeSec = nextTime;
+          this.durationSec = Math.max(0, nextDur);
+          this.emit();
+        }
+      });
+
+      audio.addEventListener('ended', () => {
+        if (this.customTracks.length > 1) {
+          const idx = this.customTracks.findIndex((t) => t.id === this.trackId);
+          const nextIdx = idx >= 0 ? (idx + 1) % this.customTracks.length : 0;
+          const nextTrack = this.customTracks[nextIdx];
+          if (nextTrack && nextTrack.id !== this.trackId) {
+            this.trackId = nextTrack.id;
+            this.currentTimeSec = 0;
+            this.durationSec = nextTrack.durationSeconds || 0;
+            this.syncPlayback();
+            return;
+          }
+        }
+        // Loop the single uploaded MP3 track cleanly
+        audio.currentTime = 0;
+        this.currentTimeSec = 0;
+        const shouldPlay =
+          this.activeSources.size > 0 && !this.muted && this.suppressionKeys.size === 0;
+        if (shouldPlay) {
+          void audio.play().catch(() => {});
+        }
+        this.emit();
+      });
+
+      audio.addEventListener('error', () => {
+        if (this.getCustomTrackById(this.trackId)) {
+          this.audioError = 'Could not load this MP3 audio file.';
+          this.emit();
+        }
+      });
+
+      this.htmlAudio = audio;
+    }
+    return this.htmlAudio;
   }
 
   private ensureAudioGraph(): AudioContext | null {
@@ -187,14 +320,22 @@ class AmbientAudioPlayer {
   }
 
   private getTargetMasterGain(): number {
-    if (this.muted || this.activeSources.size === 0 || this.suppressionKeys.size > 0) {
+    if (
+      this.muted ||
+      this.activeSources.size === 0 ||
+      this.suppressionKeys.size > 0 ||
+      this.getCustomTrackById(this.trackId) !== null
+    ) {
       return 0.0001;
     }
-    // Warm perceptual curve capping at 0.16 so background music never clips
+    // Warm perceptual curve capping at 0.16 so synth background music never clips
     return Math.max(0.0001, Math.pow(this.volume, 1.35) * 0.16);
   }
 
   private updateGainSmoothly() {
+    if (this.htmlAudio) {
+      this.htmlAudio.volume = this.muted ? 0 : Math.min(1, Math.max(0, Math.pow(this.volume, 1.1)));
+    }
     if (!this.ctx || !this.masterGain) return;
     const now = this.ctx.currentTime;
     const target = this.getTargetMasterGain();
@@ -264,7 +405,10 @@ class AmbientAudioPlayer {
 
   private scheduleStep = () => {
     const shouldSound =
-      this.activeSources.size > 0 && !this.muted && this.suppressionKeys.size === 0;
+      this.activeSources.size > 0 &&
+      !this.muted &&
+      this.suppressionKeys.size === 0 &&
+      this.getCustomTrackById(this.trackId) === null;
     if (!shouldSound) return;
 
     const ctx = this.ensureAudioGraph();
@@ -310,15 +454,109 @@ class AmbientAudioPlayer {
   private syncPlayback() {
     const shouldPlay =
       this.activeSources.size > 0 && !this.muted && this.suppressionKeys.size === 0;
-    if (shouldPlay) {
-      this.ensureAudioGraph();
-      this.updateGainSmoothly();
-      if (this.stepTimerId === null) {
-        this.startScheduler();
-      }
-    } else {
+    const customTrack = this.getCustomTrackById(this.trackId);
+
+    if (customTrack) {
+      // Custom MP3 mode: ensure Web Audio synth is silent and HTMLAudioElement drives playback
       this.stopScheduler();
       this.updateGainSmoothly();
+
+      const audio = this.ensureHtmlAudio();
+      if (audio) {
+        if (this.loadedAudioUrl !== customTrack.audioUrl) {
+          this.loadedAudioUrl = customTrack.audioUrl;
+          this.currentTimeSec = 0;
+          this.durationSec = customTrack.durationSeconds || 0;
+          this.audioError = '';
+          audio.src = customTrack.audioUrl;
+          audio.load();
+        }
+        audio.volume = this.muted ? 0 : Math.min(1, Math.max(0, Math.pow(this.volume, 1.1)));
+        if (shouldPlay) {
+          void audio.play().catch((err: unknown) => {
+            const name = (err as { name?: string } | null)?.name;
+            if (name !== 'AbortError' && name !== 'NotAllowedError') {
+              this.audioError = 'Could not start MP3 playback.';
+              this.emit();
+            }
+          });
+        } else {
+          audio.pause();
+        }
+      }
+    } else {
+      // Built-in Web Audio melody mode: pause any MP3 cleanly
+      if (this.htmlAudio) {
+        this.htmlAudio.pause();
+      }
+      this.audioError = '';
+
+      if (shouldPlay) {
+        this.ensureAudioGraph();
+        this.updateGainSmoothly();
+        if (this.stepTimerId === null) {
+          this.startScheduler();
+        }
+      } else {
+        this.stopScheduler();
+        this.updateGainSmoothly();
+      }
+    }
+
+    this.emit();
+  }
+
+  setCustomTracks(tracks: CustomAudioTrack[]) {
+    this.customTracks = tracks;
+    const currentIsCustom = this.trackId && !isBuiltInTrackId(this.trackId);
+    const currentStillExists = !currentIsCustom || Boolean(this.getCustomTrackById(this.trackId));
+
+    if (!currentStillExists) {
+      if (this.defaultTrackId && this.isTrackAvailable(this.defaultTrackId)) {
+        this.trackId = this.defaultTrackId;
+      } else if (tracks.length > 0) {
+        this.trackId = tracks[0].id;
+      } else {
+        this.trackId = 'golden_aisle';
+      }
+      this.currentTimeSec = 0;
+      this.durationSec = 0;
+      this.loadedAudioUrl = '';
+      this.syncPlayback();
+      return;
+    }
+
+    // If album default points to a custom MP3 that just loaded and user hasn't picked manually
+    if (
+      !this.hasUserManualChoice &&
+      this.defaultTrackId &&
+      this.getCustomTrackById(this.defaultTrackId) &&
+      this.trackId !== this.defaultTrackId
+    ) {
+      this.trackId = this.defaultTrackId;
+      this.currentTimeSec = 0;
+      this.durationSec = 0;
+      this.loadedAudioUrl = '';
+      this.syncPlayback();
+      return;
+    }
+
+    this.emit();
+  }
+
+  setDefaultTrackId(trackId: string) {
+    const clean = (trackId || '').trim();
+    const changedFromAlbum = clean !== this.lastSeenDefaultTrackId;
+    this.defaultTrackId = clean;
+    this.lastSeenDefaultTrackId = clean;
+
+    if (clean && changedFromAlbum && this.isTrackAvailable(clean) && !this.hasUserManualChoice) {
+      this.trackId = clean;
+      this.currentTimeSec = 0;
+      this.durationSec = 0;
+      this.loadedAudioUrl = '';
+      this.syncPlayback();
+      return;
     }
     this.emit();
   }
@@ -359,7 +597,7 @@ class AmbientAudioPlayer {
   }
 
   setVolume(nextVolume: number) {
-    const clamped = Math.min(1, Math.max(0, Number.isFinite(nextVolume) ? nextVolume : 0.65));
+    const clamped = Math.min(1, Math.max(0, Number.isFinite(nextVolume) ? nextVolume : 0.72));
     this.volume = clamped;
     if (clamped > 0.01 && this.muted) {
       this.muted = false;
@@ -373,10 +611,36 @@ class AmbientAudioPlayer {
     this.emit();
   }
 
-  setTrack(trackId: RomanticTrackId, autoStartHeader = true) {
-    if (this.trackId === trackId && this.activeSources.has('header')) return;
+  seek(seconds: number) {
+    const audio = this.htmlAudio;
+    if (!audio || !this.getCustomTrackById(this.trackId)) return;
+    const maxDur = Number.isFinite(audio.duration) && audio.duration > 0
+      ? audio.duration
+      : this.durationSec;
+    if (maxDur <= 0) return;
+    const clamped = Math.min(maxDur, Math.max(0, seconds));
+    audio.currentTime = clamped;
+    this.currentTimeSec = Math.floor(clamped);
+    this.emit();
+  }
+
+  setTrack(trackId: string, autoStartHeader = true, markManual = true) {
+    if (!this.isTrackAvailable(trackId)) return;
+    if (markManual) {
+      this.hasUserManualChoice = true;
+    }
+    const alreadySelected = this.trackId === trackId;
+    if (alreadySelected && (!autoStartHeader || this.activeSources.has('header'))) {
+      return;
+    }
     this.trackId = trackId;
     this.stepCount = 0;
+    this.audioError = '';
+    if (!alreadySelected) {
+      this.currentTimeSec = 0;
+      this.durationSec = 0;
+      this.loadedAudioUrl = '';
+    }
     try {
       localStorage.setItem(TRACK_STORAGE_KEY, trackId);
     } catch {
@@ -391,9 +655,14 @@ class AmbientAudioPlayer {
   }
 
   nextTrack() {
-    const currentIdx = ROMANTIC_TRACKS.findIndex((t) => t.id === this.trackId);
-    const nextIdx = (currentIdx + 1) % ROMANTIC_TRACKS.length;
-    this.setTrack(ROMANTIC_TRACKS[nextIdx].id, this.activeSources.has('header'));
+    const allTrackIds: string[] = [
+      ...this.customTracks.map((t) => t.id),
+      ...ROMANTIC_TRACKS.map((t) => t.id),
+    ];
+    if (allTrackIds.length === 0) return;
+    const currentIdx = allTrackIds.indexOf(this.trackId);
+    const nextIdx = (currentIdx + 1) % allTrackIds.length;
+    this.setTrack(allTrackIds[nextIdx], this.activeSources.has('header'), true);
   }
 
   setSuppressed(key: string, suppressed: boolean) {
