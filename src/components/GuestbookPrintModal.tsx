@@ -6,11 +6,13 @@ import {
 } from '../services/albumService';
 import {
   CHAPTER_LABEL_MAP,
+  getBestMediaUrl,
   type AlbumRecord,
   type CommentRecord,
   type GuestbookWishRecord,
   type PhotoRecord,
 } from '../types/album';
+import { MonogramCrest } from './MonogramCrest';
 import { ResilientImage } from './ResilientImage';
 
 interface GuestbookPrintModalProps {
@@ -147,8 +149,14 @@ export function GuestbookPrintModal({
         </div>
 
         <div className="flex-1 overflow-y-auto p-6 sm:p-10 space-y-10 bg-[#FAF9F6] dark:bg-[#0B0B0C] print:bg-white print:text-[#18181B]">
-          <div className="text-center pb-8 border-b border-[#E7E5E0] dark:border-[#27272A] print:border-[#E7E5E0]">
-            <p className="text-xs text-[#52525B] dark:text-[#A1A1AA] print:text-[#52525B] mb-2">
+          <div className="text-center pb-8 border-b border-[#C9A96E]/45 dark:border-[#27272A] print:border-[#C9A96E]/60">
+            <MonogramCrest
+              title={album.title}
+              variant="seal"
+              size="lg"
+              className="mx-auto mb-3.5"
+            />
+            <p className="text-xs uppercase tracking-[0.18em] text-[#9E7B3B] dark:text-[#D4B475] print:text-[#7A5E28] mb-2 font-medium">
               {album.subtitle}
             </p>
             <h3 className="font-serif text-4xl text-[#18181B] dark:text-[#F4F4F5] print:text-[#18181B]">
@@ -221,7 +229,7 @@ export function GuestbookPrintModal({
                         )
                       ) : (
                         <ResilientImage
-                          src={photo.imageUrl}
+                          src={getBestMediaUrl(photo)}
                           alt={photo.caption || 'Wedding moment'}
                           className="w-full h-full object-cover"
                         />

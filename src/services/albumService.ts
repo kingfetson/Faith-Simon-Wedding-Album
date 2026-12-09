@@ -21,8 +21,12 @@ import {
   CURATED_HIGHLIGHTS,
   FIELD_LIMITS,
   HERO_COVER_IMAGE,
+  type AlbumRecord,
   type CommentRecord,
+  type FocalPosition,
+  type HeroMediaType,
   type PhotoRecord,
+  type QualityTier,
   type RemovalRequestRecord,
   type WeddingChapter,
 } from '../types/album';
@@ -76,12 +80,15 @@ export async function sha256Hex(value: string): Promise<string> {
 export async function compressWeddingImage(
   file: File,
   filterId: PhotoFilterId = 'original',
-  crop: PhotoCropState = DEFAULT_PHOTO_CROP
+  crop: PhotoCropState = DEFAULT_PHOTO_CROP,
+  highQualityMode = false,
+  filterIntensity = 1
 ): Promise<{ dataUrl: string; width: number; height: number }> {
   const bitmap = await createImageBitmap(file);
   const oriented = getOrientedDimensions(bitmap.width, bitmap.height, crop.rotation || 0);
   const { sw, sh } = computeCropRect(oriented.width, oriented.height, crop);
-  const maxDimension = 1800;
+  const maxDimension = highQualityMode ? 3840 : 1800;
+  const jpegQuality = highQualityMode ? 0.95 : 0.86;
   let targetWidth = Math.round(sw);
   let targetHeight = Math.round(sh);
 
@@ -105,10 +112,10 @@ export async function compressWeddingImage(
   }
 
   const source = getOrientedSource(bitmap, crop.rotation || 0);
-  drawFilteredSourceToCanvas(source, canvas, ctx, filterId, crop);
+  drawFilteredSourceToCanvas(source, canvas, ctx, filterId, crop, filterIntensity);
   bitmap.close();
 
-  const dataUrl = canvas.toDataURL('image/jpeg', 0.86);
+  const dataUrl = canvas.toDataURL('image/jpeg', jpegQuality);
   return {
     dataUrl,
     width: canvas.width,
@@ -119,7 +126,8 @@ export async function compressWeddingImage(
 async function renderCaptionAnalysisDataUrl(
   file: File,
   filterId: PhotoFilterId = 'original',
-  crop: PhotoCropState = DEFAULT_PHOTO_CROP
+  crop: PhotoCropState = DEFAULT_PHOTO_CROP,
+  filterIntensity = 1
 ): Promise<string> {
   const bitmap = await createImageBitmap(file);
   const oriented = getOrientedDimensions(bitmap.width, bitmap.height, crop.rotation || 0);
@@ -148,7 +156,7 @@ async function renderCaptionAnalysisDataUrl(
   }
 
   const source = getOrientedSource(bitmap, crop.rotation || 0);
-  drawFilteredSourceToCanvas(source, canvas, ctx, filterId, crop);
+  drawFilteredSourceToCanvas(source, canvas, ctx, filterId, crop, filterIntensity);
   bitmap.close();
   return canvas.toDataURL('image/jpeg', 0.82);
 }
@@ -163,6 +171,7 @@ export async function suggestPhotoCaption(params: {
   user: User;
   file: File;
   filterId?: PhotoFilterId;
+  filterIntensity?: number;
   crop?: PhotoCropState;
   chapter: WeddingChapter;
   albumTitle?: string;
@@ -172,12 +181,18 @@ export async function suggestPhotoCaption(params: {
     user,
     file,
     filterId = 'original',
+    filterIntensity = 1,
     crop = DEFAULT_PHOTO_CROP,
     chapter,
     albumTitle,
     albumSubtitle,
   } = params;
-  const dataUrl = await renderCaptionAnalysisDataUrl(file, filterId, crop);
+  const dataUrl = await renderCaptionAnalysisDataUrl(
+    file,
+    filterId,
+    crop,
+    filterIntensity
+  );
   const idToken = await user.getIdToken();
 
   const response = await fetch('/api/caption', {
@@ -414,14 +429,137 @@ export async function revokeAdminRole(params: {
   }
 }
 
+export interface UpscaleResult {
+  url: string;
+  width: number;
+  height: number;
+  originalWidth: number;
+  originalHeight: number;
+  qualityTier: QualityTier;
+}
+
+interface ServerUpscaleJobResponse {
+  id: string;
+  status: 'processing' | 'done' | 'error';
+  progress: number;
+  url?: string;
+  width?: number;
+  height?: number;
+  originalWidth?: number;
+  originalHeight?: number;
+  qualityTier?: 'hd_upscaled' | 'uhd_4k';
+  error?: string;
+}
+
+export async function requestServerUpscale(params: {
+  user: User;
+  sourceUrl: string;
+  mediaType: 'photo' | 'video';
+  targetPreset?: 'hd' | 'uhd';
+  onProgress?: (percent: number) => void;
+}): Promise<UpscaleResult> {
+  const { user, sourceUrl, mediaType, targetPreset = 'uhd', onProgress } = params;
+  const startToken = await user.getIdToken();
+  const res = await fetch('/api/upscale', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${startToken}`,
+    },
+    body: JSON.stringify({
+      sourceUrl,
+      mediaType,
+      targetPreset,
+    }),
+  });
+
+  if (!res.ok) {
+    const errBody = (await res.json().catch(() => ({}))) as { error?: string };
+    throw new Error(errBody.error || 'Could not start quality upscaling.');
+  }
+
+  let job = (await res.json()) as ServerUpscaleJobResponse;
+  onProgress?.(Math.max(5, job.progress || 5));
+
+  const maxAttempts = 360; // up to ~5 minutes for long wedding videos
+  for (let attempt = 0; attempt < maxAttempts && job.status === 'processing'; attempt += 1) {
+    await new Promise((resolve) => window.setTimeout(resolve, 850));
+    const pollToken = await user.getIdToken();
+    const pollRes = await fetch(`/api/upscale/status/${encodeURIComponent(job.id)}`, {
+      headers: { Authorization: `Bearer ${pollToken}` },
+    });
+    if (!pollRes.ok) {
+      const errBody = (await pollRes.json().catch(() => ({}))) as { error?: string };
+      throw new Error(errBody.error || 'Lost connection while upscaling media.');
+    }
+    job = (await pollRes.json()) as ServerUpscaleJobResponse;
+    onProgress?.(Math.min(99, Math.max(5, job.progress || 5)));
+  }
+
+  if (job.status === 'error') {
+    throw new Error(job.error || 'Upscaling failed during processing.');
+  }
+  if (job.status !== 'done' || !job.url || !job.width || !job.height) {
+    throw new Error('Upscaling timed out before finishing.');
+  }
+
+  onProgress?.(100);
+  return {
+    url: clampString(job.url, 512),
+    width: Math.round(job.width),
+    height: Math.round(job.height),
+    originalWidth: Math.round(job.originalWidth || job.width),
+    originalHeight: Math.round(job.originalHeight || job.height),
+    qualityTier: job.qualityTier || 'uhd_4k',
+  };
+}
+
+export async function upscaleExistingMediaItem(params: {
+  user: User;
+  photo: PhotoRecord;
+  targetPreset?: 'hd' | 'uhd';
+  onProgress?: (percent: number) => void;
+}): Promise<UpscaleResult> {
+  const { user, photo, targetPreset = 'uhd', onProgress } = params;
+  const mediaType = photo.mediaType === 'video' ? 'video' : 'photo';
+  const result = await requestServerUpscale({
+    user,
+    sourceUrl: photo.imageUrl,
+    mediaType,
+    targetPreset,
+    onProgress,
+  });
+
+  if (!photo.isPreviewOnly) {
+    const path = `photos/${photo.id}`;
+    try {
+      await updateDoc(doc(db, 'photos', photo.id), {
+        upscaledUrl: result.url,
+        upscaledWidth: result.width,
+        upscaledHeight: result.height,
+        qualityTier: result.qualityTier,
+        updatedAt: serverTimestamp(),
+      });
+    } catch (error) {
+      handleFirestoreError(error, OperationType.UPDATE, path);
+    }
+  }
+
+  return result;
+}
+
 export async function uploadPhotoToAlbum(params: {
   user: User;
   file: File;
   caption: string;
   chapter: WeddingChapter;
   filterId?: PhotoFilterId;
+  filterIntensity?: number;
   crop?: PhotoCropState;
   taggedNames?: string[];
+  focalPosition?: FocalPosition;
+  upscaleQuality?: boolean;
+  onStage?: (stageLabel: string) => void;
 }): Promise<string> {
   const {
     user,
@@ -429,10 +567,21 @@ export async function uploadPhotoToAlbum(params: {
     caption,
     chapter,
     filterId = 'original',
+    filterIntensity = 1,
     crop = DEFAULT_PHOTO_CROP,
     taggedNames,
+    focalPosition = 'top',
+    upscaleQuality = false,
+    onStage,
   } = params;
-  const { dataUrl, width, height } = await compressWeddingImage(file, filterId, crop);
+  onStage?.(upscaleQuality ? 'Preparing 4K frame...' : 'Uploading...');
+  const { dataUrl, width, height } = await compressWeddingImage(
+    file,
+    filterId,
+    crop,
+    upscaleQuality,
+    filterIntensity
+  );
   const idToken = await user.getIdToken();
 
   const uploadResponse = await fetch('/api/uploads', {
@@ -450,6 +599,29 @@ export async function uploadPhotoToAlbum(params: {
   }
 
   const { url } = (await uploadResponse.json()) as { url: string };
+  let upscaledFields: {
+    upscaledUrl?: string;
+    upscaledWidth?: number;
+    upscaledHeight?: number;
+    qualityTier?: QualityTier;
+  } = {};
+
+  if (upscaleQuality) {
+    onStage?.('Upscaling to 4K...');
+    const upscaled = await requestServerUpscale({
+      user,
+      sourceUrl: url,
+      mediaType: 'photo',
+      targetPreset: 'uhd',
+    });
+    upscaledFields = {
+      upscaledUrl: upscaled.url,
+      upscaledWidth: upscaled.width,
+      upscaledHeight: upscaled.height,
+      qualityTier: upscaled.qualityTier,
+    };
+  }
+
   const photoId = generateSafeId('photo');
   const path = `photos/${photoId}`;
   const cleanTags = sanitizeTaggedNames(taggedNames);
@@ -466,7 +638,9 @@ export async function uploadPhotoToAlbum(params: {
       width,
       height,
       isFeatured: false,
+      focalPosition,
       mediaType: 'photo',
+      ...upscaledFields,
       taggedNames: cleanTags,
       status: 'active',
       commentCount: 0,
@@ -495,20 +669,12 @@ function inferVideoContentType(file: File): string {
 
 const VIDEO_CHUNK_SIZE = 4 * 1024 * 1024;
 
-export async function uploadVideoToAlbum(params: {
-  user: User;
-  file: File;
-  caption: string;
-  chapter: WeddingChapter;
-  thumbnailDataUrl?: string;
-  taggedNames?: string[];
-  onProgress?: (percent: number) => void;
-}): Promise<string> {
-  const { user, file, caption, chapter, thumbnailDataUrl, taggedNames, onProgress } = params;
-  const { width, height, durationSeconds } = await extractVideoMetadata(file);
+async function uploadVideoBinaryFile(
+  user: User,
+  file: File,
+  onProgress?: (percent: number) => void
+): Promise<string> {
   const contentType = inferVideoContentType(file);
-  let url = '';
-
   if (file.size <= VIDEO_CHUNK_SIZE) {
     const idToken = await user.getIdToken();
     const uploadResponse = await fetch('/api/uploads/video', {
@@ -526,74 +692,132 @@ export async function uploadVideoToAlbum(params: {
     }
 
     const body = (await uploadResponse.json()) as { url: string };
-    url = body.url;
     onProgress?.(100);
-  } else {
-    const initToken = await user.getIdToken();
-    const initRes = await fetch('/api/uploads/video/init', {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${initToken}`,
-      },
-      body: JSON.stringify({
-        contentType,
-        totalBytes: file.size,
-      }),
-    });
-
-    if (!initRes.ok) {
-      const errBody = (await initRes.json().catch(() => ({}))) as { error?: string };
-      throw new Error(errBody.error || 'Could not start video upload.');
-    }
-
-    const { uploadId } = (await initRes.json()) as { uploadId: string };
-    const totalChunks = Math.ceil(file.size / VIDEO_CHUNK_SIZE);
-
-    for (let chunkIndex = 0; chunkIndex < totalChunks; chunkIndex += 1) {
-      const start = chunkIndex * VIDEO_CHUNK_SIZE;
-      const end = Math.min(file.size, start + VIDEO_CHUNK_SIZE);
-      const slice = file.slice(start, end);
-      const token = await user.getIdToken();
-
-      const chunkRes = await fetch('/api/uploads/video/chunk', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/octet-stream',
-          'X-Upload-Id': uploadId,
-          'X-Chunk-Index': String(chunkIndex),
-          Authorization: `Bearer ${token}`,
-        },
-        body: slice,
-      });
-
-      if (!chunkRes.ok) {
-        const errBody = (await chunkRes.json().catch(() => ({}))) as { error?: string };
-        throw new Error(errBody.error || 'Video chunk upload failed.');
-      }
-
-      onProgress?.(Math.min(99, Math.round((end / file.size) * 100)));
-    }
-
-    const completeToken = await user.getIdToken();
-    const completeRes = await fetch('/api/uploads/video/complete', {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${completeToken}`,
-      },
-      body: JSON.stringify({ uploadId }),
-    });
-
-    if (!completeRes.ok) {
-      const errBody = (await completeRes.json().catch(() => ({}))) as { error?: string };
-      throw new Error(errBody.error || 'Could not finalize video upload.');
-    }
-
-    const body = (await completeRes.json()) as { url: string };
-    url = body.url;
-    onProgress?.(100);
+    return body.url;
   }
+
+  const initToken = await user.getIdToken();
+  const initRes = await fetch('/api/uploads/video/init', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${initToken}`,
+    },
+    body: JSON.stringify({
+      contentType,
+      totalBytes: file.size,
+    }),
+  });
+
+  if (!initRes.ok) {
+    const errBody = (await initRes.json().catch(() => ({}))) as { error?: string };
+    throw new Error(errBody.error || 'Could not start video upload.');
+  }
+
+  const { uploadId } = (await initRes.json()) as { uploadId: string };
+  const totalChunks = Math.ceil(file.size / VIDEO_CHUNK_SIZE);
+
+  for (let chunkIndex = 0; chunkIndex < totalChunks; chunkIndex += 1) {
+    const start = chunkIndex * VIDEO_CHUNK_SIZE;
+    const end = Math.min(file.size, start + VIDEO_CHUNK_SIZE);
+    const slice = file.slice(start, end);
+    const token = await user.getIdToken();
+
+    const chunkRes = await fetch('/api/uploads/video/chunk', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/octet-stream',
+        'X-Upload-Id': uploadId,
+        'X-Chunk-Index': String(chunkIndex),
+        Authorization: `Bearer ${token}`,
+      },
+      body: slice,
+    });
+
+    if (!chunkRes.ok) {
+      const errBody = (await chunkRes.json().catch(() => ({}))) as { error?: string };
+      throw new Error(errBody.error || 'Video chunk upload failed.');
+    }
+
+    onProgress?.(Math.min(99, Math.round((end / file.size) * 100)));
+  }
+
+  const completeToken = await user.getIdToken();
+  const completeRes = await fetch('/api/uploads/video/complete', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${completeToken}`,
+    },
+    body: JSON.stringify({ uploadId }),
+  });
+
+  if (!completeRes.ok) {
+    const errBody = (await completeRes.json().catch(() => ({}))) as { error?: string };
+    throw new Error(errBody.error || 'Could not finalize video upload.');
+  }
+
+  const body = (await completeRes.json()) as { url: string };
+  onProgress?.(100);
+  return body.url;
+}
+
+export async function uploadHeroImageFile(user: User, file: File): Promise<string> {
+  const { dataUrl } = await compressWeddingImage(file, 'original', DEFAULT_PHOTO_CROP);
+  const idToken = await user.getIdToken();
+  const uploadResponse = await fetch('/api/uploads', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${idToken}`,
+    },
+    body: JSON.stringify({ dataUrl }),
+  });
+
+  if (!uploadResponse.ok) {
+    const errBody = (await uploadResponse.json().catch(() => ({}))) as { error?: string };
+    throw new Error(errBody.error || 'Failed to upload hero image.');
+  }
+
+  const { url } = (await uploadResponse.json()) as { url: string };
+  return clampString(url, 512);
+}
+
+export async function uploadHeroVideoFile(
+  user: User,
+  file: File,
+  onProgress?: (percent: number) => void
+): Promise<string> {
+  const url = await uploadVideoBinaryFile(user, file, onProgress);
+  return clampString(url, 512);
+}
+
+export async function uploadVideoToAlbum(params: {
+  user: User;
+  file: File;
+  caption: string;
+  chapter: WeddingChapter;
+  thumbnailDataUrl?: string;
+  taggedNames?: string[];
+  focalPosition?: FocalPosition;
+  upscaleQuality?: boolean;
+  onProgress?: (percent: number) => void;
+  onUpscaleProgress?: (percent: number) => void;
+}): Promise<string> {
+  const {
+    user,
+    file,
+    caption,
+    chapter,
+    thumbnailDataUrl,
+    taggedNames,
+    focalPosition = 'top',
+    upscaleQuality = false,
+    onProgress,
+    onUpscaleProgress,
+  } = params;
+  const { width, height, durationSeconds } = await extractVideoMetadata(file);
+  const url = await uploadVideoBinaryFile(user, file, onProgress);
 
   const idToken = await user.getIdToken();
 
@@ -619,6 +843,30 @@ export async function uploadVideoToAlbum(params: {
     }
   }
 
+  let upscaledFields: {
+    upscaledUrl?: string;
+    upscaledWidth?: number;
+    upscaledHeight?: number;
+    qualityTier?: QualityTier;
+  } = {};
+
+  if (upscaleQuality) {
+    onUpscaleProgress?.(5);
+    const upscaled = await requestServerUpscale({
+      user,
+      sourceUrl: url,
+      mediaType: 'video',
+      targetPreset: 'uhd',
+      onProgress: onUpscaleProgress,
+    });
+    upscaledFields = {
+      upscaledUrl: upscaled.url,
+      upscaledWidth: upscaled.width,
+      upscaledHeight: upscaled.height,
+      qualityTier: upscaled.qualityTier,
+    };
+  }
+
   const videoId = generateSafeId('video');
   const path = `photos/${videoId}`;
   const cleanTags = sanitizeTaggedNames(taggedNames);
@@ -635,9 +883,11 @@ export async function uploadVideoToAlbum(params: {
       width,
       height,
       isFeatured: false,
+      focalPosition,
       mediaType: 'video',
       durationSeconds,
       ...(thumbnailUrl ? { thumbnailUrl } : {}),
+      ...upscaledFields,
       taggedNames: cleanTags,
       status: 'active',
       commentCount: 0,
@@ -650,6 +900,22 @@ export async function uploadVideoToAlbum(params: {
     return videoId;
   } catch (error) {
     handleFirestoreError(error, OperationType.CREATE, path);
+  }
+}
+
+export async function updatePhotoFocalPosition(params: {
+  photoId: string;
+  focalPosition: FocalPosition;
+}): Promise<void> {
+  const { photoId, focalPosition } = params;
+  const path = `photos/${photoId}`;
+  try {
+    await updateDoc(doc(db, 'photos', photoId), {
+      focalPosition,
+      updatedAt: serverTimestamp(),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, path);
   }
 }
 
@@ -799,6 +1065,9 @@ export async function updateAlbumSettings(params: {
   title: string;
   subtitle: string;
   coverImageUrl: string;
+  heroMediaType?: HeroMediaType;
+  heroVideoUrl?: string;
+  heroFocalPosition?: FocalPosition;
   passcodeEnabled: boolean;
   passcodePlaintext: string;
   existingPasscodeSha256: string;
@@ -808,6 +1077,9 @@ export async function updateAlbumSettings(params: {
     title,
     subtitle,
     coverImageUrl,
+    heroMediaType = 'photo',
+    heroVideoUrl = '',
+    heroFocalPosition = 'top',
     passcodeEnabled,
     passcodePlaintext,
     existingPasscodeSha256,
@@ -835,6 +1107,9 @@ export async function updateAlbumSettings(params: {
       title: cleanTitle,
       subtitle: cleanSubtitle,
       coverImageUrl: clampString(coverImageUrl || HERO_COVER_IMAGE, 512),
+      heroMediaType,
+      heroVideoUrl: clampString(heroVideoUrl || '', 512),
+      heroFocalPosition,
       passcodeEnabled,
       passcodeSha256: nextHash,
       seededHighlights,
@@ -843,6 +1118,28 @@ export async function updateAlbumSettings(params: {
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, path);
   }
+}
+
+export async function updateAlbumHeroMedia(params: {
+  album: AlbumRecord;
+  heroMediaType: HeroMediaType;
+  coverImageUrl?: string;
+  heroVideoUrl?: string;
+  heroFocalPosition?: FocalPosition;
+}): Promise<void> {
+  const { album, heroMediaType, coverImageUrl, heroVideoUrl, heroFocalPosition } = params;
+  await updateAlbumSettings({
+    title: album.title,
+    subtitle: album.subtitle,
+    coverImageUrl: coverImageUrl !== undefined ? coverImageUrl : album.coverImageUrl,
+    heroMediaType,
+    heroVideoUrl: heroVideoUrl !== undefined ? heroVideoUrl : album.heroVideoUrl || '',
+    heroFocalPosition: heroFocalPosition || album.heroFocalPosition || 'top',
+    passcodeEnabled: album.passcodeEnabled,
+    passcodePlaintext: '',
+    existingPasscodeSha256: album.passcodeSha256,
+    seededHighlights: album.seededHighlights,
+  });
 }
 
 export async function fetchCommentsForPhoto(photoId: string): Promise<CommentRecord[]> {
@@ -871,10 +1168,14 @@ export async function fetchCommentsForPhoto(photoId: string): Promise<CommentRec
   }
 }
 
-export async function downloadSinglePhoto(photo: PhotoRecord): Promise<void> {
-  const url = photo.imageUrl.startsWith('/api/uploads/')
-    ? `${photo.imageUrl}?download=1`
-    : photo.imageUrl;
+export async function downloadSinglePhoto(
+  photo: PhotoRecord,
+  preferOriginal = false
+): Promise<void> {
+  const sourceUrl = preferOriginal ? photo.imageUrl : photo.upscaledUrl || photo.imageUrl;
+  const url = sourceUrl.startsWith('/api/uploads/')
+    ? `${sourceUrl}?download=1`
+    : sourceUrl;
   const response = await fetch(url);
   if (!response.ok) {
     throw new Error('Could not download media file.');
@@ -888,12 +1189,13 @@ export async function downloadSinglePhoto(photo: PhotoRecord): Promise<void> {
     .replace(/[^a-z0-9]+/g, '-')
     .replace(/^-|-$/g, '')
     .slice(0, 40);
-  const urlExtMatch = /\.([a-z0-9]+)(?:\?|$)/i.exec(photo.imageUrl);
+  const urlExtMatch = /\.([a-z0-9]+)(?:\?|$)/i.exec(sourceUrl);
   const ext =
     photo.mediaType === 'video'
       ? urlExtMatch?.[1] || 'mp4'
       : 'jpg';
-  link.download = `${safeSlug || 'wedding-moment'}.${ext}`;
+  const qualitySuffix = !preferOriginal && photo.upscaledUrl ? '-uhd' : '';
+  link.download = `${safeSlug || 'wedding-moment'}${qualitySuffix}.${ext}`;
   document.body.appendChild(link);
   link.click();
   document.body.removeChild(link);
@@ -912,7 +1214,8 @@ export async function downloadPhotosAsZip(params: {
   for (let i = 0; i < photos.length; i += 1) {
     const photo = photos[i];
     try {
-      const res = await fetch(photo.imageUrl);
+      const sourceUrl = photo.upscaledUrl || photo.imageUrl;
+      const res = await fetch(sourceUrl);
       if (res.ok) {
         const blob = await res.blob();
         const slug = (photo.caption || photo.chapter || 'moment')
@@ -921,7 +1224,7 @@ export async function downloadPhotosAsZip(params: {
           .replace(/^-|-$/g, '')
           .slice(0, 32);
         const indexLabel = String(i + 1).padStart(2, '0');
-        const urlExtMatch = /\.([a-z0-9]+)(?:\?|$)/i.exec(photo.imageUrl);
+        const urlExtMatch = /\.([a-z0-9]+)(?:\?|$)/i.exec(sourceUrl);
         const ext = photo.mediaType === 'video' ? urlExtMatch?.[1] || 'mp4' : 'jpg';
         zip.file(`${indexLabel}-${slug || 'moment'}.${ext}`, blob);
       }
@@ -1062,6 +1365,9 @@ export async function adminDeletePhotoDirect(params: {
   if (photo.thumbnailUrl) {
     await cleanupServerUpload(adminUser, photo.thumbnailUrl);
   }
+  if (photo.upscaledUrl) {
+    await cleanupServerUpload(adminUser, photo.upscaledUrl);
+  }
 }
 
 export async function adminDeleteComment(params: {
@@ -1091,6 +1397,15 @@ export async function publishOfficialHighlights(adminUser: User): Promise<void> 
       title: String(existingData?.title || 'Faith & Simon'),
       subtitle: String(existingData?.subtitle || 'Villa Cortona · September 19, 2026'),
       coverImageUrl: String(existingData?.coverImageUrl || HERO_COVER_IMAGE),
+      heroMediaType:
+        existingData?.heroMediaType === 'video' || existingData?.heroMediaType === 'none'
+          ? existingData.heroMediaType
+          : 'photo',
+      heroVideoUrl: String(existingData?.heroVideoUrl || ''),
+      heroFocalPosition:
+        existingData?.heroFocalPosition === 'center' || existingData?.heroFocalPosition === 'bottom'
+          ? existingData.heroFocalPosition
+          : 'top',
       passcodeEnabled: Boolean(existingData?.passcodeEnabled || false),
       passcodeSha256: String(existingData?.passcodeSha256 || ''),
       seededHighlights: true,

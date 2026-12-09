@@ -28,6 +28,51 @@ html.dark {
   }
 }
 
+@keyframes kenBurnsA {
+  0% {
+    transform: scale(1) translate3d(0, 0, 0);
+  }
+  100% {
+    transform: scale(1.075) translate3d(-1.4%, -0.8%, 0);
+  }
+}
+
+@keyframes kenBurnsB {
+  0% {
+    transform: scale(1.075) translate3d(1.4%, 0.8%, 0);
+  }
+  100% {
+    transform: scale(1) translate3d(0, 0, 0);
+  }
+}
+
+@keyframes cinematicCrossfade {
+  0% {
+    opacity: 0;
+  }
+  100% {
+    opacity: 1;
+  }
+}
+
+.animate-ken-burns-a {
+  animation: kenBurnsA 11s ease-in-out infinite alternate;
+  will-change: transform;
+}
+
+.animate-ken-burns-b {
+  animation: kenBurnsB 11s ease-in-out infinite alternate;
+  will-change: transform;
+}
+
+.animate-ken-burns-paused {
+  animation-play-state: paused !important;
+}
+
+.animate-cinematic-fade {
+  animation: cinematicCrossfade 850ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+
 @media print {
   html,
   body {

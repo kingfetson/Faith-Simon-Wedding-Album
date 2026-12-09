@@ -4,6 +4,7 @@ import {
   Camera,
   Check,
   Crop,
+  Eye,
   Film,
   KeyRound,
   RotateCcw,
@@ -26,6 +27,7 @@ import {
   CHAPTER_LABEL_MAP,
   CHAPTER_OPTIONS,
   FIELD_LIMITS,
+  type FocalPosition,
   type WeddingChapter,
 } from '../types/album';
 import {
@@ -65,7 +67,11 @@ interface QueuedPhoto {
   originalUrl: string;
   previewUrl: string;
   filterId: PhotoFilterId;
+  filterIntensity: number;
   crop: PhotoCropState;
+  focalPosition: FocalPosition;
+  upscaleQuality: boolean;
+  stageLabel?: string;
   caption: string;
   tagsText: string;
   aiHint?: string;
@@ -82,6 +88,9 @@ interface QueuedVideo {
   coverTimeSeconds: number;
   durationSeconds: number;
   thumbnailDataUrl: string;
+  focalPosition: FocalPosition;
+  upscaleQuality: boolean;
+  stageLabel?: string;
   progressPct?: number;
   caption: string;
   tagsText: string;
@@ -106,9 +115,10 @@ function formatVideoTime(seconds: number): string {
 async function renderCanvasPreview(
   file: File,
   filterId: PhotoFilterId,
-  crop: PhotoCropState = DEFAULT_PHOTO_CROP
+  crop: PhotoCropState = DEFAULT_PHOTO_CROP,
+  filterIntensity = 1
 ): Promise<string> {
-  if (filterId === 'original' && !isPhotoCropped(crop)) {
+  if ((filterId === 'original' || filterIntensity <= 0.01) && !isPhotoCropped(crop)) {
     return '';
   }
   const bitmap = await createImageBitmap(file);
@@ -135,7 +145,7 @@ async function renderCanvasPreview(
     return '';
   }
   const source = getOrientedSource(bitmap, crop.rotation || 0);
-  drawFilteredSourceToCanvas(source, canvas, ctx, filterId, crop);
+  drawFilteredSourceToCanvas(source, canvas, ctx, filterId, crop, filterIntensity);
   bitmap.close();
   return canvas.toDataURL('image/jpeg', 0.8);
 }
@@ -159,6 +169,8 @@ export function UploadModal({
   const [activeVideoEditorId, setActiveVideoEditorId] = useState<string | null>(null);
   const [defaultChapter, setDefaultChapter] = useState<WeddingChapter>('ceremony');
   const [defaultFilter, setDefaultFilter] = useState<PhotoFilterId>('original');
+  const [defaultFilterIntensity, setDefaultFilterIntensity] = useState(1);
+  const [comparingOriginal, setComparingOriginal] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [suggestingIds, setSuggestingIds] = useState<Record<string, boolean>>({});
   const [error, setError] = useState('');
@@ -303,8 +315,9 @@ export function UploadModal({
         orientedSource,
         canvas,
         ctx,
-        activePhotoItem.filterId,
-        activePhotoItem.crop
+        comparingOriginal ? 'original' : activePhotoItem.filterId,
+        activePhotoItem.crop,
+        comparingOriginal ? 1 : activePhotoItem.filterIntensity
       );
 
       // Subtle rule-of-thirds composition guide overlay
@@ -338,7 +351,9 @@ export function UploadModal({
     activePhotoItem?.id,
     activePhotoItem?.file,
     activePhotoItem?.filterId,
+    activePhotoItem?.filterIntensity,
     activePhotoItem?.crop,
+    comparingOriginal,
   ]);
 
   if (!open) return null;
@@ -371,7 +386,12 @@ export function UploadModal({
           const filtered =
             defaultFilter === 'original'
               ? ''
-              : await renderCanvasPreview(file, defaultFilter).catch(() => '');
+              : await renderCanvasPreview(
+                  file,
+                  defaultFilter,
+                  DEFAULT_PHOTO_CROP,
+                  defaultFilterIntensity
+                ).catch(() => '');
           return {
             id: `${Date.now()}_${idx}_${Math.random().toString(36).slice(2, 7)}`,
             kind: 'photo',
@@ -379,7 +399,10 @@ export function UploadModal({
             originalUrl,
             previewUrl: filtered || originalUrl,
             filterId: defaultFilter,
+            filterIntensity: defaultFilterIntensity,
             crop: { ...DEFAULT_PHOTO_CROP },
+            focalPosition: 'top',
+            upscaleQuality: true,
             caption: '',
             tagsText: '',
             chapter: defaultChapter,
@@ -421,6 +444,8 @@ export function UploadModal({
       coverTimeSeconds: 0,
       durationSeconds: 0,
       thumbnailDataUrl: '',
+      focalPosition: 'top',
+      upscaleQuality: false,
       caption: '',
       tagsText: '',
       chapter: defaultChapter,
@@ -468,13 +493,14 @@ export function UploadModal({
     file: File,
     filterId: PhotoFilterId,
     crop: PhotoCropState,
-    originalUrl: string
+    originalUrl: string,
+    filterIntensity = 1
   ) => {
     if (thumbnailTimerRef.current !== null) {
       window.clearTimeout(thumbnailTimerRef.current);
     }
     thumbnailTimerRef.current = window.setTimeout(() => {
-      void renderCanvasPreview(file, filterId, crop)
+      void renderCanvasPreview(file, filterId, crop, filterIntensity)
         .then((previewDataUrl) => {
           updateQueueItem(photoId, { previewUrl: previewDataUrl || originalUrl });
         })
@@ -490,11 +516,40 @@ export function UploadModal({
     );
     if (!target || submitting || target.status === 'done') return;
 
-    const previewDataUrl =
-      (await renderCanvasPreview(target.file, filterId, target.crop).catch(() => '')) ||
-      target.originalUrl;
+    const nextIntensity =
+      filterId === 'original'
+        ? 1
+        : target.filterId === 'original' || target.filterIntensity <= 0.05
+          ? 1
+          : target.filterIntensity;
 
-    updateQueueItem(photoId, { filterId, previewUrl: previewDataUrl });
+    const previewDataUrl =
+      (await renderCanvasPreview(
+        target.file,
+        filterId,
+        target.crop,
+        nextIntensity
+      ).catch(() => '')) || target.originalUrl;
+
+    updateQueueItem(photoId, {
+      filterId,
+      filterIntensity: nextIntensity,
+      previewUrl: previewDataUrl,
+    });
+  };
+
+  const handleFilterIntensityChange = (photo: QueuedPhoto, nextIntensity: number) => {
+    if (submitting || photo.status === 'done') return;
+    const clamped = Math.min(1, Math.max(0, nextIntensity));
+    updateQueueItem(photo.id, { filterIntensity: clamped });
+    scheduleThumbnailRefresh(
+      photo.id,
+      photo.file,
+      photo.filterId,
+      photo.crop,
+      photo.originalUrl,
+      clamped
+    );
   };
 
   const handleUpdateCrop = (
@@ -514,7 +569,8 @@ export function UploadModal({
         photo.file,
         photo.filterId,
         nextCrop,
-        photo.originalUrl
+        photo.originalUrl,
+        photo.filterIntensity
       );
     }
   };
@@ -623,21 +679,34 @@ export function UploadModal({
         activePhotoItem.file,
         activePhotoItem.filterId,
         activePhotoItem.crop,
-        activePhotoItem.originalUrl
+        activePhotoItem.originalUrl,
+        activePhotoItem.filterIntensity
       );
     }
   };
 
-  const applyFilterToAllPhotos = async (filterId: PhotoFilterId) => {
+  const applyFilterToAllPhotos = async (
+    filterId: PhotoFilterId,
+    filterIntensity = 1
+  ) => {
     setDefaultFilter(filterId);
+    setDefaultFilterIntensity(filterIntensity);
     const photoTargets = queue.filter(
       (i): i is QueuedPhoto => i.kind === 'photo' && i.status === 'ready'
     );
     for (const item of photoTargets) {
       const previewDataUrl =
-        (await renderCanvasPreview(item.file, filterId, item.crop).catch(() => '')) ||
-        item.originalUrl;
-      updateQueueItem(item.id, { filterId, previewUrl: previewDataUrl });
+        (await renderCanvasPreview(
+          item.file,
+          filterId,
+          item.crop,
+          filterIntensity
+        ).catch(() => '')) || item.originalUrl;
+      updateQueueItem(item.id, {
+        filterId,
+        filterIntensity,
+        previewUrl: previewDataUrl,
+      });
     }
   };
 
@@ -658,6 +727,7 @@ export function UploadModal({
         user,
         file: item.file,
         filterId: item.filterId,
+        filterIntensity: item.filterIntensity,
         crop: item.crop,
         chapter: item.chapter,
         albumTitle,
@@ -696,6 +766,8 @@ export function UploadModal({
     setSuggestingIds({});
     setDefaultChapter('ceremony');
     setDefaultFilter('original');
+    setDefaultFilterIntensity(1);
+    setComparingOriginal(false);
     setError('');
     setPasscodeInput('');
     setPasscodeError('');
@@ -745,8 +817,14 @@ export function UploadModal({
                 caption: item.caption,
                 chapter: item.chapter,
                 filterId: item.filterId,
+                filterIntensity: item.filterIntensity,
                 crop: item.crop,
+                focalPosition: item.focalPosition,
+                upscaleQuality: item.upscaleQuality,
                 taggedNames: parsedTags,
+                onStage: (stageLabel) => {
+                  updateQueueItem(item.id, { stageLabel });
+                },
               })
             : await uploadVideoToAlbum({
                 user,
@@ -754,9 +832,14 @@ export function UploadModal({
                 caption: item.caption,
                 chapter: item.chapter,
                 thumbnailDataUrl: item.thumbnailDataUrl || undefined,
+                focalPosition: item.focalPosition,
+                upscaleQuality: item.upscaleQuality,
                 taggedNames: parsedTags,
                 onProgress: (pct) => {
-                  updateQueueItem(item.id, { progressPct: pct });
+                  updateQueueItem(item.id, { stageLabel: 'Uploading', progressPct: pct });
+                },
+                onUpscaleProgress: (pct) => {
+                  updateQueueItem(item.id, { stageLabel: 'Upscaling HD/4K', progressPct: pct });
                 },
               });
         if (!firstUploadedId) firstUploadedId = uploadedId;
@@ -798,7 +881,7 @@ export function UploadModal({
               Share Captured Moments
             </h2>
             <p className="text-xs text-[#52525B] dark:text-[#A1A1AA] mt-0.5">
-              Apply editorial B&amp;W or vintage photo filters, or share wedding video clips live
+              Style moments with Instagram-inspired Grayscale, Sepia, Vintage Warm &amp; Vibrant filters, or share wedding videos
             </p>
           </div>
           <button
@@ -941,7 +1024,7 @@ export function UploadModal({
               </p>
               <p className="text-xs text-[#52525B] dark:text-[#A1A1AA] mt-1">
                 {uploadMode === 'photo'
-                  ? `JPEG, PNG, or WebP · Up to ${MAX_PHOTO_BATCH} photos with B&W & vintage filters`
+                  ? `JPEG, PNG, or WebP · Up to ${MAX_PHOTO_BATCH} photos with Grayscale, Sepia, Vintage Warm & Vibrant filters`
                   : `MP4, WebM, or MOV · Up to ${MAX_VIDEO_BATCH} clips (large HD videos supported)`}
               </p>
               <input
@@ -970,9 +1053,35 @@ export function UploadModal({
                       className="w-3.5 h-3.5 text-[#1B4332] dark:text-[#74C69D]"
                       aria-hidden="true"
                     />
-                    Canvas Darkroom Crop &amp; Filter Studio
+                    Darkroom Filter &amp; Framing Studio
                   </span>
-                  <div className="flex items-center gap-3">
+                  <div className="flex flex-wrap items-center gap-3">
+                    {activePhotoItem.filterId !== 'original' &&
+                      activePhotoItem.filterIntensity > 0.01 && (
+                        <button
+                          type="button"
+                          onPointerDown={() => setComparingOriginal(true)}
+                          onPointerUp={() => setComparingOriginal(false)}
+                          onPointerLeave={() => setComparingOriginal(false)}
+                          onPointerCancel={() => setComparingOriginal(false)}
+                          onKeyDown={(e) => {
+                            if (e.key === ' ' || e.key === 'Enter') {
+                              setComparingOriginal(true);
+                            }
+                          }}
+                          onKeyUp={() => setComparingOriginal(false)}
+                          onBlur={() => setComparingOriginal(false)}
+                          aria-pressed={comparingOriginal}
+                          className={`px-2.5 py-1 text-[11px] font-medium rounded-md border inline-flex items-center gap-1 whitespace-nowrap select-none transition-colors ${
+                            comparingOriginal
+                              ? 'bg-[#18181B] dark:bg-[#F4F4F5] border-[#18181B] dark:border-[#F4F4F5] text-white dark:text-[#18181B]'
+                              : 'bg-white dark:bg-[#141416] border-[#E7E5E0] dark:border-[#27272A] text-[#18181B] dark:text-[#F4F4F5] hover:border-[#1B4332] dark:hover:border-[#74C69D]'
+                          }`}
+                        >
+                          <Eye className="w-3 h-3 text-[#1B4332] dark:text-[#74C69D]" aria-hidden="true" />
+                          {comparingOriginal ? 'Showing Original' : 'Hold to Compare'}
+                        </button>
+                      )}
                     {isPhotoCropped(activePhotoItem.crop) && (
                       <button
                         type="button"
@@ -990,7 +1099,12 @@ export function UploadModal({
                       <button
                         type="button"
                         disabled={submitting}
-                        onClick={() => void applyFilterToAllPhotos(activePhotoItem.filterId)}
+                        onClick={() =>
+                          void applyFilterToAllPhotos(
+                            activePhotoItem.filterId,
+                            activePhotoItem.filterIntensity
+                          )
+                        }
                         className="text-xs font-medium text-[#1B4332] dark:text-[#74C69D] hover:underline whitespace-nowrap"
                       >
                         Apply “
@@ -998,6 +1112,10 @@ export function UploadModal({
                           PHOTO_FILTER_PRESETS.find((p) => p.id === activePhotoItem.filterId)
                             ?.label
                         }
+                        {activePhotoItem.filterId !== 'original' &&
+                        Math.round(activePhotoItem.filterIntensity * 100) < 100
+                          ? ` ${Math.round(activePhotoItem.filterIntensity * 100)}%`
+                          : ''}
                         ” to all photos
                       </button>
                     )}
@@ -1017,9 +1135,11 @@ export function UploadModal({
                     }`}
                   />
                   <span className="text-[11px] text-white/70 tabular-nums">
-                    {isPhotoCropped(activePhotoItem.crop)
-                      ? `Drag inside frame to reposition · ${activePhotoItem.crop.zoom.toFixed(2)}× zoom`
-                      : 'Choose an aspect ratio or zoom in to drag & frame'}
+                    {comparingOriginal
+                      ? 'Showing unfiltered original'
+                      : isPhotoCropped(activePhotoItem.crop)
+                        ? `Drag inside frame to reposition · ${activePhotoItem.crop.zoom.toFixed(2)}× zoom`
+                        : 'Choose a filter below or zoom in to drag & frame'}
                   </span>
                 </div>
 
@@ -1113,25 +1233,155 @@ export function UploadModal({
                   </label>
                 </div>
 
-                {/* Film & B&W Filter Presets */}
-                <div className="flex flex-wrap gap-2 pt-2 border-t border-[#E7E5E0] dark:border-[#27272A]">
-                  {PHOTO_FILTER_PRESETS.map((preset) => (
-                    <button
-                      key={preset.id}
-                      type="button"
-                      disabled={submitting || activePhotoItem.status === 'done'}
-                      onClick={() =>
-                        void handleSelectPhotoFilter(activePhotoItem.id, preset.id)
+                {/* Instagram-Style Visual Photo Filter Carousel & Intensity */}
+                <div className="pt-3 border-t border-[#E7E5E0] dark:border-[#27272A] space-y-3">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[11px] font-semibold uppercase tracking-wider text-[#52525B] dark:text-[#A1A1AA]">
+                      Photo Filters
+                    </span>
+                    <span className="text-[11px] font-medium text-[#1B4332] dark:text-[#74C69D] tabular-nums">
+                      {
+                        PHOTO_FILTER_PRESETS.find((p) => p.id === activePhotoItem.filterId)
+                          ?.label
                       }
-                      className={`px-3 py-1.5 text-xs font-medium rounded-lg border transition-colors whitespace-nowrap ${
-                        activePhotoItem.filterId === preset.id
-                          ? 'bg-[#1B4332] dark:bg-[#2D6A4F] border-[#1B4332] dark:border-[#2D6A4F] text-white'
-                          : 'bg-white dark:bg-[#141416] border-[#E7E5E0] dark:border-[#27272A] text-[#18181B] dark:text-[#F4F4F5] hover:border-[#1B4332] dark:hover:border-[#74C69D]'
-                      }`}
-                    >
-                      {preset.label}
-                    </button>
-                  ))}
+                      {activePhotoItem.filterId !== 'original'
+                        ? ` · ${Math.round(activePhotoItem.filterIntensity * 100)}%`
+                        : ''}
+                    </span>
+                  </div>
+
+                  <div
+                    className="flex items-start gap-2.5 overflow-x-auto pb-1 pt-0.5"
+                    role="radiogroup"
+                    aria-label="Photo filter presets"
+                  >
+                    {PHOTO_FILTER_PRESETS.map((preset) => {
+                      const isActive = activePhotoItem.filterId === preset.id;
+                      return (
+                        <button
+                          key={preset.id}
+                          type="button"
+                          role="radio"
+                          aria-checked={isActive}
+                          disabled={submitting || activePhotoItem.status === 'done'}
+                          onClick={() =>
+                            void handleSelectPhotoFilter(activePhotoItem.id, preset.id)
+                          }
+                          className="w-16 shrink-0 flex flex-col items-center gap-1.5 group focus:outline-none disabled:opacity-50"
+                        >
+                          <span
+                            className={`w-16 h-16 rounded-xl overflow-hidden bg-[#18181B] block transition-all ${
+                              isActive
+                                ? 'ring-2 ring-[#1B4332] dark:ring-[#74C69D] ring-offset-2 ring-offset-[#FAF9F6] dark:ring-offset-[#0B0B0C]'
+                                : 'border border-[#E7E5E0] dark:border-[#27272A] group-hover:border-[#1B4332] dark:group-hover:border-[#74C69D]'
+                            }`}
+                          >
+                            <img
+                              src={activePhotoItem.originalUrl}
+                              alt=""
+                              className={`w-full h-full object-cover ${preset.previewClass}`}
+                            />
+                          </span>
+                          <span
+                            className={`text-[11px] leading-tight whitespace-nowrap transition-colors ${
+                              isActive
+                                ? 'font-semibold text-[#1B4332] dark:text-[#74C69D]'
+                                : 'font-medium text-[#52525B] dark:text-[#A1A1AA] group-hover:text-[#18181B] dark:group-hover:text-[#F4F4F5]'
+                            }`}
+                          >
+                            {preset.label}
+                          </span>
+                        </button>
+                      );
+                    })}
+                  </div>
+
+                  {activePhotoItem.filterId !== 'original' && (
+                    <label className="flex items-center gap-2.5 text-xs text-[#52525B] dark:text-[#A1A1AA] pt-0.5">
+                      <span className="text-[11px] font-medium whitespace-nowrap">
+                        Filter Strength
+                      </span>
+                      <input
+                        type="range"
+                        min={0}
+                        max={100}
+                        step={1}
+                        disabled={submitting || activePhotoItem.status === 'done'}
+                        value={Math.round(activePhotoItem.filterIntensity * 100)}
+                        onChange={(e) =>
+                          handleFilterIntensityChange(
+                            activePhotoItem,
+                            Number(e.target.value) / 100
+                          )
+                        }
+                        aria-label="Filter strength percentage"
+                        className="flex-1 max-w-xs accent-[#1B4332] dark:accent-[#74C69D]"
+                      />
+                      <span className="w-10 text-right tabular-nums text-[11px] font-medium text-[#18181B] dark:text-[#F4F4F5]">
+                        {Math.round(activePhotoItem.filterIntensity * 100)}%
+                      </span>
+                    </label>
+                  )}
+                </div>
+
+                {/* Home Grid Vertical Alignment & 4K Upscale Quality */}
+                <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-[#E7E5E0] dark:border-[#27272A]">
+                  <span className="text-[11px] font-medium text-[#52525B] dark:text-[#A1A1AA]">
+                    Home Grid Framing (Prevents cutting off faces)
+                  </span>
+                  <div className="flex items-center gap-1.5">
+                    {(
+                      [
+                        { id: 'top', label: 'Upper Body' },
+                        { id: 'center', label: 'Center' },
+                        { id: 'bottom', label: 'Lower Body' },
+                      ] as const
+                    ).map((opt) => (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        disabled={submitting || activePhotoItem.status === 'done'}
+                        onClick={() =>
+                          updateQueueItem(activePhotoItem.id, { focalPosition: opt.id })
+                        }
+                        className={`px-2.5 py-1 text-[11px] font-medium rounded-md border transition-colors whitespace-nowrap ${
+                          activePhotoItem.focalPosition === opt.id
+                            ? 'bg-[#18181B] dark:bg-[#F4F4F5] border-[#18181B] dark:border-[#F4F4F5] text-white dark:text-[#18181B]'
+                            : 'bg-white dark:bg-[#141416] border-[#E7E5E0] dark:border-[#27272A] text-[#52525B] dark:text-[#A1A1AA] hover:text-[#18181B] dark:hover:text-[#F4F4F5]'
+                        }`}
+                      >
+                        {opt.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-[#E7E5E0] dark:border-[#27272A]">
+                  <div>
+                    <span className="text-[11px] font-medium text-[#18181B] dark:text-[#F4F4F5] block">
+                      4K UHD Optical Upscale
+                    </span>
+                    <span className="text-[11px] text-[#71717A] dark:text-[#A1A1AA]">
+                      Upscales to crisp 4K detail without altering faces
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    disabled={submitting || activePhotoItem.status === 'done'}
+                    aria-pressed={activePhotoItem.upscaleQuality}
+                    onClick={() =>
+                      updateQueueItem(activePhotoItem.id, {
+                        upscaleQuality: !activePhotoItem.upscaleQuality,
+                      })
+                    }
+                    className={`px-3 py-1.5 text-[11px] font-medium rounded-lg border transition-colors whitespace-nowrap shrink-0 ${
+                      activePhotoItem.upscaleQuality
+                        ? 'bg-[#1B4332] dark:bg-[#2D6A4F] border-[#1B4332] dark:border-[#2D6A4F] text-white'
+                        : 'bg-white dark:bg-[#141416] border-[#E7E5E0] dark:border-[#27272A] text-[#52525B] dark:text-[#A1A1AA]'
+                    }`}
+                  >
+                    {activePhotoItem.upscaleQuality ? '4K Upscale On' : 'Standard Quality'}
+                  </button>
                 </div>
               </div>
             )}
@@ -1236,6 +1486,34 @@ export function UploadModal({
                       Set Cover Frame
                     </button>
                   </div>
+                </div>
+
+                <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-[#E7E5E0] dark:border-[#27272A]">
+                  <div>
+                    <span className="text-[11px] font-medium text-[#18181B] dark:text-[#F4F4F5] block">
+                      HD / 4K Video Upscale
+                    </span>
+                    <span className="text-[11px] text-[#71717A] dark:text-[#A1A1AA]">
+                      Denoises &amp; upscales clip clarity after upload (or upscale anytime in viewer)
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    disabled={submitting || activeVideoItem.status === 'done'}
+                    aria-pressed={activeVideoItem.upscaleQuality}
+                    onClick={() =>
+                      updateQueueItem(activeVideoItem.id, {
+                        upscaleQuality: !activeVideoItem.upscaleQuality,
+                      })
+                    }
+                    className={`px-3 py-1.5 text-[11px] font-medium rounded-lg border transition-colors whitespace-nowrap shrink-0 ${
+                      activeVideoItem.upscaleQuality
+                        ? 'bg-[#1B4332] dark:bg-[#2D6A4F] border-[#1B4332] dark:border-[#2D6A4F] text-white'
+                        : 'bg-white dark:bg-[#141416] border-[#E7E5E0] dark:border-[#27272A] text-[#52525B] dark:text-[#A1A1AA]'
+                    }`}
+                  >
+                    {activeVideoItem.upscaleQuality ? '4K / HD+ Upscale On' : 'Original Quality'}
+                  </button>
                 </div>
               </div>
             )}
@@ -1346,6 +1624,10 @@ export function UploadModal({
                                   PHOTO_FILTER_PRESETS.find((p) => p.id === item.filterId)
                                     ?.label
                                 }
+                                {item.filterId !== 'original' &&
+                                Math.round(item.filterIntensity * 100) < 100
+                                  ? ` ${Math.round(item.filterIntensity * 100)}%`
+                                  : ''}
                                 {(item.crop.rotation || 0) !== 0
                                   ? ` · ${item.crop.rotation}°`
                                   : ''}
@@ -1370,9 +1652,27 @@ export function UploadModal({
                             {item.status === 'uploading' && (
                               <span className="text-[#1B4332] dark:text-[#74C69D] font-medium tabular-nums">
                                 {item.kind === 'video' && typeof item.progressPct === 'number'
-                                  ? `Uploading ${item.progressPct}%...`
-                                  : 'Uploading...'}
+                                  ? `${item.stageLabel || 'Uploading'} ${item.progressPct}%...`
+                                  : item.stageLabel || 'Uploading...'}
                               </span>
+                            )}
+                            {item.status !== 'uploading' && item.status !== 'done' && (
+                              <button
+                                type="button"
+                                disabled={submitting}
+                                onClick={() =>
+                                  updateQueueItem(item.id, {
+                                    upscaleQuality: !item.upscaleQuality,
+                                  })
+                                }
+                                className={`text-[11px] font-medium transition-colors whitespace-nowrap ${
+                                  item.upscaleQuality
+                                    ? 'text-[#1B4332] dark:text-[#74C69D]'
+                                    : 'text-[#71717A] dark:text-[#A1A1AA] hover:text-[#18181B] dark:hover:text-[#F4F4F5]'
+                                }`}
+                              >
+                                {item.upscaleQuality ? '4K Upscale On' : 'Standard'}
+                              </button>
                             )}
                             {item.status === 'done' && (
                               <span className="text-[#1B4332] dark:text-[#74C69D] font-medium inline-flex items-center gap-1">

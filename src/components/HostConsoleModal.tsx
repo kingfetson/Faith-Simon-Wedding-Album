@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import type { User } from 'firebase/auth';
 import {
   collection,
@@ -10,13 +10,18 @@ import {
 import {
   Check,
   Copy,
+  EyeOff,
+  Film,
+  Image as ImageIcon,
   KeyRound,
   Mail,
+  Play,
   Printer,
   QrCode,
   Settings,
   ShieldCheck,
   Trash2,
+  Upload,
   UserPlus,
   Users,
   X,
@@ -31,21 +36,30 @@ import {
   grantAdminByUid,
   revokeAdminRole,
   updateAlbumSettings,
+  uploadHeroImageFile,
+  uploadHeroVideoFile,
 } from '../services/albumService';
 import {
   BOOTSTRAPPED_ADMIN_EMAIL,
   FIELD_LIMITS,
+  getBestMediaUrl,
+  getFocalObjectClass,
   HERO_COVER_IMAGE,
   type AdminRoleRecord,
   type AlbumRecord,
   type CohostInviteRecord,
+  type FocalPosition,
+  type HeroMediaType,
   type PhotoRecord,
   type RemovalRequestRecord,
 } from '../types/album';
 import { ResilientImage } from './ResilientImage';
 
+export type HostConsoleTab = 'consent' | 'cohosts' | 'settings' | 'qr';
+
 interface HostConsoleModalProps {
   open: boolean;
+  initialTab?: HostConsoleTab;
   adminUser: User | null;
   album: AlbumRecord;
   photos: PhotoRecord[];
@@ -55,15 +69,22 @@ interface HostConsoleModalProps {
 
 const ROLE_PRESETS = ['Co-Host', 'Photographer', 'Wedding Planner', 'Family Host'];
 
+const FOCAL_OPTIONS: { id: FocalPosition; label: string }[] = [
+  { id: 'top', label: 'Upper Body (Top)' },
+  { id: 'center', label: 'Center' },
+  { id: 'bottom', label: 'Lower Body' },
+];
+
 export function HostConsoleModal({
   open,
+  initialTab = 'consent',
   adminUser,
   album,
   photos,
   requests,
   onClose,
 }: HostConsoleModalProps) {
-  const [activeTab, setActiveTab] = useState<'consent' | 'cohosts' | 'settings' | 'qr'>('consent');
+  const [activeTab, setActiveTab] = useState<HostConsoleTab>(initialTab);
   const [notes, setNotes] = useState<Record<string, string>>({});
   const [busyId, setBusyId] = useState<string | null>(null);
   const [error, setError] = useState('');
@@ -82,23 +103,41 @@ export function HostConsoleModal({
   const [directRole, setDirectRole] = useState('Photographer');
   const [grantingUid, setGrantingUid] = useState(false);
 
-  // Settings form state
+  // Settings & Hero Studio form state
   const [title, setTitle] = useState(album.title);
   const [subtitle, setSubtitle] = useState(album.subtitle);
   const [coverImageUrl, setCoverImageUrl] = useState(album.coverImageUrl || HERO_COVER_IMAGE);
+  const [heroMediaType, setHeroMediaType] = useState<HeroMediaType>(album.heroMediaType || 'photo');
+  const [heroVideoUrl, setHeroVideoUrl] = useState(album.heroVideoUrl || '');
+  const [heroFocalPosition, setHeroFocalPosition] = useState<FocalPosition>(
+    album.heroFocalPosition || 'top'
+  );
   const [passcodeEnabled, setPasscodeEnabled] = useState(album.passcodeEnabled);
   const [passcodePlaintext, setPasscodePlaintext] = useState('');
   const [savingSettings, setSavingSettings] = useState(false);
   const [settingsSaved, setSettingsSaved] = useState(false);
+  const [uploadingHeroKind, setUploadingHeroKind] = useState<'photo' | 'video' | null>(null);
+  const [heroUploadPct, setHeroUploadPct] = useState(0);
+
+  const heroPhotoInputRef = useRef<HTMLInputElement | null>(null);
+  const heroVideoInputRef = useRef<HTMLInputElement | null>(null);
 
   // Printable QR Code Data URL
   const [qrDataUrl, setQrDataUrl] = useState('');
 
   useEffect(() => {
     if (!open) return;
+    setActiveTab(initialTab);
+  }, [open, initialTab]);
+
+  useEffect(() => {
+    if (!open) return;
     setTitle(album.title);
     setSubtitle(album.subtitle);
     setCoverImageUrl(album.coverImageUrl || HERO_COVER_IMAGE);
+    setHeroMediaType(album.heroMediaType || 'photo');
+    setHeroVideoUrl(album.heroVideoUrl || '');
+    setHeroFocalPosition(album.heroFocalPosition || 'top');
     setPasscodeEnabled(album.passcodeEnabled);
     setPasscodePlaintext('');
     setSettingsSaved(false);
@@ -313,7 +352,11 @@ export function HostConsoleModal({
 
   const handleSaveSettings = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (savingSettings) return;
+    if (savingSettings || uploadingHeroKind) return;
+    if (heroMediaType === 'video' && !heroVideoUrl.trim()) {
+      setError('Please upload a hero video or choose an uploaded album video first.');
+      return;
+    }
     setSavingSettings(true);
     setSettingsSaved(false);
     setError('');
@@ -322,6 +365,9 @@ export function HostConsoleModal({
         title,
         subtitle,
         coverImageUrl,
+        heroMediaType,
+        heroVideoUrl,
+        heroFocalPosition,
         passcodeEnabled,
         passcodePlaintext,
         existingPasscodeSha256: album.passcodeSha256,
@@ -336,17 +382,91 @@ export function HostConsoleModal({
     }
   };
 
-  const coverChoices = [
+  const handleUploadHeroPhoto = async (file: File | undefined) => {
+    if (!file || !adminUser || uploadingHeroKind) return;
+    if (!['image/jpeg', 'image/png', 'image/webp'].includes(file.type)) {
+      setError('Please select a JPEG, PNG, or WebP photograph for the hero cover.');
+      return;
+    }
+    setUploadingHeroKind('photo');
+    setSettingsSaved(false);
+    setError('');
+    try {
+      const uploadedUrl = await uploadHeroImageFile(adminUser, file);
+      setCoverImageUrl(uploadedUrl);
+      setHeroMediaType('photo');
+      await updateAlbumSettings({
+        title,
+        subtitle,
+        coverImageUrl: uploadedUrl,
+        heroMediaType: 'photo',
+        heroVideoUrl,
+        heroFocalPosition,
+        passcodeEnabled,
+        passcodePlaintext,
+        existingPasscodeSha256: album.passcodeSha256,
+        seededHighlights: album.seededHighlights,
+      });
+      setSettingsSaved(true);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to upload hero photograph.');
+    } finally {
+      setUploadingHeroKind(null);
+    }
+  };
+
+  const handleUploadHeroVideo = async (file: File | undefined) => {
+    if (!file || !adminUser || uploadingHeroKind) return;
+    const isValidVideo =
+      ['video/mp4', 'video/webm', 'video/quicktime'].includes(file.type) ||
+      /\.(mp4|m4v|webm|mov)$/i.test(file.name);
+    if (!isValidVideo) {
+      setError('Please choose an MP4, WebM, or MOV video file for the hero section.');
+      return;
+    }
+    setUploadingHeroKind('video');
+    setHeroUploadPct(0);
+    setSettingsSaved(false);
+    setError('');
+    try {
+      const uploadedUrl = await uploadHeroVideoFile(adminUser, file, (pct) => {
+        setHeroUploadPct(pct);
+      });
+      setHeroVideoUrl(uploadedUrl);
+      setHeroMediaType('video');
+      await updateAlbumSettings({
+        title,
+        subtitle,
+        coverImageUrl,
+        heroMediaType: 'video',
+        heroVideoUrl: uploadedUrl,
+        heroFocalPosition,
+        passcodeEnabled,
+        passcodePlaintext,
+        existingPasscodeSha256: album.passcodeSha256,
+        seededHighlights: album.seededHighlights,
+      });
+      setSettingsSaved(true);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to upload hero video.');
+    } finally {
+      setUploadingHeroKind(null);
+      setHeroUploadPct(0);
+    }
+  };
+
+  const albumPhotoChoices = [
     { id: 'default-hero', url: HERO_COVER_IMAGE, label: 'Default Courtyard Portrait' },
     ...photos
       .filter((p) => p.mediaType !== 'video')
-      .slice(0, 8)
       .map((p) => ({
         id: p.id,
-        url: p.imageUrl,
-        label: p.caption ? p.caption.slice(0, 42) : p.chapter,
+        url: getBestMediaUrl(p),
+        label: p.caption ? p.caption.slice(0, 42) : p.uploaderName,
       })),
   ];
+
+  const albumVideoChoices = photos.filter((p) => p.mediaType === 'video');
 
   return (
     <div
@@ -422,7 +542,7 @@ export function HostConsoleModal({
               }`}
             >
               <Settings className="w-3.5 h-3.5" aria-hidden="true" />
-              Album &amp; Passcode
+              Hero &amp; Album
             </button>
             <button
               type="button"
@@ -829,30 +949,258 @@ export function HostConsoleModal({
                 </div>
               </div>
 
-              <div>
-                <p className="text-xs font-medium text-[#18181B] dark:text-[#F4F4F5] mb-2">
-                  Hero Cover Portrait
-                </p>
-                <div className="grid grid-cols-3 sm:grid-cols-5 gap-2.5">
-                  {coverChoices.map((choice) => (
-                    <button
-                      key={choice.id}
-                      type="button"
-                      onClick={() => setCoverImageUrl(choice.url)}
-                      className={`relative aspect-[4/3] rounded-lg overflow-hidden border-2 transition-colors ${
-                        coverImageUrl === choice.url
-                          ? 'border-[#1B4332] dark:border-[#74C69D]'
-                          : 'border-transparent opacity-75 hover:opacity-100'
-                      }`}
-                    >
-                      <ResilientImage
-                        src={choice.url}
-                        alt={choice.label}
-                        className="w-full h-full object-cover"
-                      />
-                    </button>
-                  ))}
+              {/* Hero Section Media Studio */}
+              <div className="bg-[#FAF9F6] dark:bg-[#1C1C20] border border-[#E7E5E0] dark:border-[#27272A] rounded-xl p-4 sm:p-5 space-y-5">
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div>
+                    <h3 className="text-sm font-semibold text-[#18181B] dark:text-[#F4F4F5]">
+                      Hero Showcase Media
+                    </h3>
+                    <p className="text-xs text-[#52525B] dark:text-[#A1A1AA] mt-0.5">
+                      Choose any uploaded photo, upload a hero video with playback buttons, or remove hero media
+                    </p>
+                  </div>
                 </div>
+
+                {/* 3-Way Hero Mode Switcher */}
+                <div
+                  className="inline-flex flex-wrap gap-1.5 bg-[#F2EFE9] dark:bg-[#141416] p-1 rounded-xl"
+                  role="radiogroup"
+                  aria-label="Hero showcase display mode"
+                >
+                  <button
+                    type="button"
+                    role="radio"
+                    aria-checked={heroMediaType === 'photo'}
+                    onClick={() => setHeroMediaType('photo')}
+                    className={`px-3.5 py-2 text-xs font-medium rounded-lg transition-colors inline-flex items-center gap-1.5 whitespace-nowrap ${
+                      heroMediaType === 'photo'
+                        ? 'bg-white dark:bg-[#1C1C20] text-[#18181B] dark:text-[#F4F4F5] shadow-xs'
+                        : 'text-[#52525B] dark:text-[#A1A1AA] hover:text-[#18181B] dark:hover:text-[#F4F4F5]'
+                    }`}
+                  >
+                    <ImageIcon className="w-3.5 h-3.5 text-[#1B4332] dark:text-[#74C69D]" aria-hidden="true" />
+                    Hero Photo
+                  </button>
+                  <button
+                    type="button"
+                    role="radio"
+                    aria-checked={heroMediaType === 'video'}
+                    onClick={() => setHeroMediaType('video')}
+                    className={`px-3.5 py-2 text-xs font-medium rounded-lg transition-colors inline-flex items-center gap-1.5 whitespace-nowrap ${
+                      heroMediaType === 'video'
+                        ? 'bg-white dark:bg-[#1C1C20] text-[#18181B] dark:text-[#F4F4F5] shadow-xs'
+                        : 'text-[#52525B] dark:text-[#A1A1AA] hover:text-[#18181B] dark:hover:text-[#F4F4F5]'
+                    }`}
+                  >
+                    <Film className="w-3.5 h-3.5 text-[#1B4332] dark:text-[#74C69D]" aria-hidden="true" />
+                    Hero Video
+                  </button>
+                  <button
+                    type="button"
+                    role="radio"
+                    aria-checked={heroMediaType === 'none'}
+                    onClick={() => setHeroMediaType('none')}
+                    className={`px-3.5 py-2 text-xs font-medium rounded-lg transition-colors inline-flex items-center gap-1.5 whitespace-nowrap ${
+                      heroMediaType === 'none'
+                        ? 'bg-white dark:bg-[#1C1C20] text-[#18181B] dark:text-[#F4F4F5] shadow-xs'
+                        : 'text-[#52525B] dark:text-[#A1A1AA] hover:text-[#18181B] dark:hover:text-[#F4F4F5]'
+                    }`}
+                  >
+                    <EyeOff className="w-3.5 h-3.5 text-[#991B1B] dark:text-[#FCA5A5]" aria-hidden="true" />
+                    Remove Hero Picture
+                  </button>
+                </div>
+
+                {/* Vertical Framing Control */}
+                {heroMediaType !== 'none' && (
+                  <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
+                    <span className="text-xs font-medium text-[#18181B] dark:text-[#F4F4F5]">
+                      Hero Vertical Framing
+                    </span>
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      {FOCAL_OPTIONS.map((opt) => (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          onClick={() => setHeroFocalPosition(opt.id)}
+                          className={`px-3 py-1.5 text-xs font-medium rounded-lg border transition-colors whitespace-nowrap ${
+                            heroFocalPosition === opt.id
+                              ? 'bg-[#18181B] dark:bg-[#F4F4F5] border-[#18181B] dark:border-[#F4F4F5] text-white dark:text-[#18181B]'
+                              : 'bg-white dark:bg-[#141416] border-[#E7E5E0] dark:border-[#27272A] text-[#52525B] dark:text-[#A1A1AA] hover:text-[#18181B] dark:hover:text-[#F4F4F5]'
+                          }`}
+                        >
+                          {opt.label}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                )}
+
+                {heroMediaType === 'photo' && (
+                  <div className="space-y-3">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <p className="text-xs font-medium text-[#18181B] dark:text-[#F4F4F5]">
+                        Select Any Uploaded Photo ({albumPhotoChoices.length})
+                      </p>
+                      <div>
+                        <input
+                          ref={heroPhotoInputRef}
+                          type="file"
+                          accept="image/jpeg,image/png,image/webp"
+                          onChange={(e) => {
+                            void handleUploadHeroPhoto(e.target.files?.[0]);
+                            e.target.value = '';
+                          }}
+                          className="hidden"
+                        />
+                        <button
+                          type="button"
+                          disabled={uploadingHeroKind !== null}
+                          onClick={() => heroPhotoInputRef.current?.click()}
+                          className="h-8 px-3 rounded-lg border border-[#E7E5E0] dark:border-[#27272A] bg-white dark:bg-[#141416] text-xs font-medium text-[#1B4332] dark:text-[#74C69D] hover:border-[#1B4332] dark:hover:border-[#74C69D] disabled:opacity-50 inline-flex items-center gap-1.5 whitespace-nowrap"
+                        >
+                          <Upload className="w-3.5 h-3.5" aria-hidden="true" />
+                          {uploadingHeroKind === 'photo'
+                            ? 'Uploading Photo...'
+                            : 'Upload New Hero Photo'}
+                        </button>
+                      </div>
+                    </div>
+
+                    <div className="grid grid-cols-3 sm:grid-cols-5 gap-2.5 max-h-60 overflow-y-auto pr-1">
+                      {albumPhotoChoices.map((choice) => {
+                        const selected = coverImageUrl === choice.url;
+                        return (
+                          <button
+                            key={choice.id}
+                            type="button"
+                            onClick={() => setCoverImageUrl(choice.url)}
+                            title={choice.label}
+                            className={`relative aspect-[4/3] rounded-lg overflow-hidden border-2 transition-colors ${
+                              selected
+                                ? 'border-[#1B4332] dark:border-[#74C69D] opacity-100'
+                                : 'border-transparent opacity-75 hover:opacity-100'
+                            }`}
+                          >
+                            <ResilientImage
+                              src={choice.url}
+                              alt={choice.label}
+                              className={`w-full h-full object-cover ${getFocalObjectClass(heroFocalPosition)}`}
+                            />
+                            {selected && (
+                              <span className="absolute top-1.5 right-1.5 w-5 h-5 rounded-full bg-[#1B4332] text-white flex items-center justify-center shadow-xs">
+                                <Check className="w-3 h-3" aria-hidden="true" />
+                              </span>
+                            )}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
+
+                {heroMediaType === 'video' && (
+                  <div className="space-y-4">
+                    <div className="flex flex-wrap items-center justify-between gap-3">
+                      <div className="space-y-0.5">
+                        <p className="text-xs font-medium text-[#18181B] dark:text-[#F4F4F5]">
+                          Upload or Pick a Hero Video
+                        </p>
+                        <p className="text-[11px] text-[#52525B] dark:text-[#A1A1AA]">
+                          Supports MP4, WebM, or MOV (including large HD videos &gt;50 MB)
+                        </p>
+                      </div>
+                      <div>
+                        <input
+                          ref={heroVideoInputRef}
+                          type="file"
+                          accept="video/mp4,video/webm,video/quicktime,.mp4,.m4v,.webm,.mov"
+                          onChange={(e) => {
+                            void handleUploadHeroVideo(e.target.files?.[0]);
+                            e.target.value = '';
+                          }}
+                          className="hidden"
+                        />
+                        <button
+                          type="button"
+                          disabled={uploadingHeroKind !== null}
+                          onClick={() => heroVideoInputRef.current?.click()}
+                          className="h-9 px-3.5 rounded-lg bg-[#1B4332] dark:bg-[#2D6A4F] text-white hover:bg-[#143326] dark:hover:bg-[#245740] text-xs font-medium disabled:opacity-50 inline-flex items-center gap-1.5 whitespace-nowrap tabular-nums"
+                        >
+                          <Upload className="w-3.5 h-3.5" aria-hidden="true" />
+                          {uploadingHeroKind === 'video'
+                            ? `Uploading Video ${heroUploadPct}%...`
+                            : 'Upload Hero Video'}
+                        </button>
+                      </div>
+                    </div>
+
+                    {heroVideoUrl && (
+                      <div className="rounded-xl overflow-hidden bg-black border border-[#E7E5E0] dark:border-[#27272A] h-48">
+                        <video
+                          key={heroVideoUrl}
+                          src={heroVideoUrl}
+                          poster={coverImageUrl || undefined}
+                          controls
+                          muted
+                          loop
+                          playsInline
+                          className={`w-full h-full object-cover ${getFocalObjectClass(heroFocalPosition)}`}
+                        />
+                      </div>
+                    )}
+
+                    {albumVideoChoices.length > 0 && (
+                      <div className="space-y-2">
+                        <p className="text-xs font-medium text-[#18181B] dark:text-[#F4F4F5]">
+                          Or Choose From Uploaded Wedding Videos ({albumVideoChoices.length})
+                        </p>
+                        <div className="grid grid-cols-2 sm:grid-cols-3 gap-2.5 max-h-48 overflow-y-auto pr-1">
+                          {albumVideoChoices.map((vid) => {
+                            const bestVidUrl = getBestMediaUrl(vid);
+                            const selected = heroVideoUrl === bestVidUrl;
+                            return (
+                              <button
+                                key={vid.id}
+                                type="button"
+                                onClick={() => setHeroVideoUrl(bestVidUrl)}
+                                className={`relative aspect-video rounded-lg overflow-hidden bg-black border-2 text-left transition-colors ${
+                                  selected
+                                    ? 'border-[#1B4332] dark:border-[#74C69D]'
+                                    : 'border-transparent opacity-80 hover:opacity-100'
+                                }`}
+                              >
+                                <video
+                                  src={bestVidUrl}
+                                  poster={vid.thumbnailUrl || undefined}
+                                  preload="metadata"
+                                  muted
+                                  playsInline
+                                  className={`w-full h-full object-cover ${getFocalObjectClass(heroFocalPosition)}`}
+                                />
+                                <span className="absolute inset-0 bg-black/30 flex items-center justify-center">
+                                  <Play className="w-5 h-5 text-white fill-current" aria-hidden="true" />
+                                </span>
+                                {selected && (
+                                  <span className="absolute top-1.5 right-1.5 w-5 h-5 rounded-full bg-[#1B4332] text-white flex items-center justify-center shadow-xs">
+                                    <Check className="w-3 h-3" aria-hidden="true" />
+                                  </span>
+                                )}
+                              </button>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                {heroMediaType === 'none' && (
+                  <p className="text-xs text-[#52525B] dark:text-[#A1A1AA] bg-white dark:bg-[#141416] border border-[#E7E5E0] dark:border-[#27272A] rounded-lg px-4 py-3 leading-relaxed">
+                    Hero picture and video will be hidden on the home page, leaving a clean typography welcome header. Click “Save Hero &amp; Album Settings” below to apply.
+                  </p>
+                )}
               </div>
 
               <div className="bg-[#FAF9F6] dark:bg-[#1C1C20] border border-[#E7E5E0] dark:border-[#27272A] rounded-xl p-4 space-y-4">
@@ -908,15 +1256,15 @@ export function HostConsoleModal({
               <div className="flex items-center gap-4">
                 <button
                   type="submit"
-                  disabled={savingSettings}
+                  disabled={savingSettings || uploadingHeroKind !== null}
                   className="px-5 py-2.5 text-sm font-medium bg-[#1B4332] dark:bg-[#2D6A4F] text-white rounded-lg hover:bg-[#143326] dark:hover:bg-[#245740] disabled:opacity-50 transition-colors"
                 >
-                  {savingSettings ? 'Saving...' : 'Save Album Settings'}
+                  {savingSettings ? 'Saving...' : 'Save Hero & Album Settings'}
                 </button>
                 {settingsSaved && (
                   <span className="text-xs font-medium text-[#1B4332] dark:text-[#74C69D] inline-flex items-center gap-1">
                     <Check className="w-4 h-4" aria-hidden="true" />
-                    Settings updated live
+                    Hero &amp; settings updated live
                   </span>
                 )}
               </div>

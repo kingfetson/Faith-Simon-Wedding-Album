@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { Camera } from 'lucide-react';
 
 interface ResilientImageProps {
@@ -6,6 +6,8 @@ interface ResilientImageProps {
   alt: string;
   className?: string;
   fallbackTitle?: string;
+  width?: number;
+  height?: number;
 }
 
 export function ResilientImage({
@@ -13,8 +15,14 @@ export function ResilientImage({
   alt,
   className = '',
   fallbackTitle,
+  width,
+  height,
 }: ResilientImageProps) {
   const [failed, setFailed] = useState(false);
+
+  useEffect(() => {
+    setFailed(false);
+  }, [src]);
 
   if (failed || !src) {
     return (
@@ -35,6 +43,8 @@ export function ResilientImage({
     <img
       src={src}
       alt={alt}
+      width={width}
+      height={height}
       referrerPolicy="no-referrer"
       onError={() => setFailed(true)}
       className={className}

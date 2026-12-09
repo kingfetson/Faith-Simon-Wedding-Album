@@ -11,7 +11,7 @@ import {
   X,
 } from 'lucide-react';
 import { downloadPhotosAsZip } from '../services/albumService';
-import { CHAPTER_LABEL_MAP, type PhotoRecord } from '../types/album';
+import { CHAPTER_LABEL_MAP, getBestMediaUrl, type PhotoRecord } from '../types/album';
 import { ResilientImage } from './ResilientImage';
 
 export interface ProfileTarget {
@@ -381,7 +381,7 @@ export function GuestProfileModal({
                     {photo.mediaType === 'video' ? (
                       <>
                         <video
-                          src={photo.imageUrl}
+                          src={getBestMediaUrl(photo)}
                           poster={photo.thumbnailUrl || undefined}
                           preload="metadata"
                           muted
@@ -394,7 +394,7 @@ export function GuestProfileModal({
                       </>
                     ) : (
                       <ResilientImage
-                        src={photo.imageUrl}
+                        src={getBestMediaUrl(photo)}
                         alt={photo.caption || 'Uploaded wedding moment'}
                         fallbackTitle={photo.caption}
                         className="w-full h-full object-cover transition-transform duration-200 group-hover:scale-[1.02]"

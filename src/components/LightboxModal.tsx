@@ -13,6 +13,7 @@ import {
   Clock,
   Download,
   Heart,
+  Image as ImageIcon,
   Lock,
   Maximize2,
   MessageSquare,
@@ -23,6 +24,7 @@ import {
   RotateCcw,
   RotateCw,
   Send,
+  Sparkles,
   Star,
   Trash2,
   Users,
@@ -40,12 +42,20 @@ import {
   postPhotoComment,
   submitRemovalRequest,
   togglePhotoFeatured,
+  updateAlbumHeroMedia,
+  updatePhotoFocalPosition,
   updatePhotoTags,
+  upscaleExistingMediaItem,
 } from '../services/albumService';
 import {
   CHAPTER_LABEL_MAP,
   FIELD_LIMITS,
+  getBestMediaDimensions,
+  getBestMediaUrl,
+  getQualityBadgeLabel,
+  type AlbumRecord,
   type CommentRecord,
+  type FocalPosition,
   type PhotoRecord,
   type RemovalRequestRecord,
 } from '../types/album';
@@ -55,6 +65,7 @@ import { ResilientImage } from './ResilientImage';
 interface LightboxModalProps {
   photo: PhotoRecord | null;
   photos: PhotoRecord[];
+  album?: AlbumRecord;
   user: User | null;
   isAdmin: boolean;
   favoritedPhotoIds: Set<string>;
@@ -85,6 +96,7 @@ function formatTimestamp(ms: number): string {
 export function LightboxModal({
   photo,
   photos,
+  album,
   user,
   isAdmin,
   favoritedPhotoIds,
@@ -107,6 +119,12 @@ export function LightboxModal({
   const [actionError, setActionError] = useState('');
   const [downloading, setDownloading] = useState(false);
   const [togglingFeatured, setTogglingFeatured] = useState(false);
+  const [savingFocal, setSavingFocal] = useState(false);
+  const [settingHero, setSettingHero] = useState(false);
+  const [heroNotice, setHeroNotice] = useState('');
+  const [upscaling, setUpscaling] = useState(false);
+  const [upscaleProgress, setUpscaleProgress] = useState(0);
+  const [qualityView, setQualityView] = useState<'best' | 'original'>('best');
   const [tagInput, setTagInput] = useState('');
   const [savingTags, setSavingTags] = useState(false);
 
@@ -117,6 +135,8 @@ export function LightboxModal({
   const [musicEnabled, setMusicEnabled] = useState(false);
   const [videoLooping, setVideoLooping] = useState(true);
   const [rotationDeg, setRotationDeg] = useState<0 | 90 | 180 | 270>(0);
+  const [outgoingSlide, setOutgoingSlide] = useState<{ id: string; url: string; caption: string } | null>(null);
+  const prevSlideRef = useRef<{ id: string; url: string; caption: string } | null>(null);
   const containerRef = useRef<HTMLDivElement | null>(null);
   const enteredBrowserFullscreenRef = useRef(false);
   const onSelectPhotoRef = useRef(onSelectPhoto);
@@ -132,7 +152,7 @@ export function LightboxModal({
     setSlideshowActive(false);
     setSlideshowPaused(false);
     setMusicEnabled(false);
-    ambientAudio.stop();
+    ambientAudio.stop('lightbox');
     if (document.fullscreenElement) {
       document.exitFullscreen?.().catch(() => {});
     }
@@ -167,20 +187,28 @@ export function LightboxModal({
       setSlideshowActive(false);
       setSlideshowPaused(false);
       setMusicEnabled(false);
-      ambientAudio.stop();
+      ambientAudio.stop('lightbox');
     }
   }, [Boolean(photo), initialSlideshow]);
 
   useEffect(() => {
     if (photo && slideshowActive && !slideshowPaused && musicEnabled) {
-      ambientAudio.start();
+      ambientAudio.start('lightbox');
     } else {
-      ambientAudio.stop();
+      ambientAudio.stop('lightbox');
     }
     return () => {
-      ambientAudio.stop();
+      ambientAudio.stop('lightbox');
     };
   }, [Boolean(photo), slideshowActive, slideshowPaused, musicEnabled]);
+
+  useEffect(() => {
+    const isVideoOpen = Boolean(photo && photo.mediaType === 'video');
+    ambientAudio.setSuppressed('lightbox-video', isVideoOpen);
+    return () => {
+      ambientAudio.setSuppressed('lightbox-video', false);
+    };
+  }, [photo?.id, photo?.mediaType]);
 
   useEffect(() => {
     const handleFullscreenChange = () => {
@@ -189,7 +217,7 @@ export function LightboxModal({
         setSlideshowActive(false);
         setSlideshowPaused(false);
         setMusicEnabled(false);
-        ambientAudio.stop();
+        ambientAudio.stop('lightbox');
       }
     };
     document.addEventListener('fullscreenchange', handleFullscreenChange);
@@ -197,11 +225,48 @@ export function LightboxModal({
   }, []);
 
   useEffect(() => {
+    if (!photo || photo.mediaType === 'video' || !slideshowActive) {
+      prevSlideRef.current =
+        photo && photo.mediaType !== 'video'
+          ? {
+              id: photo.id,
+              url: getBestMediaUrl(photo),
+              caption: photo.caption || 'Wedding moment',
+            }
+          : null;
+      setOutgoingSlide(null);
+      return;
+    }
+
+    const prev = prevSlideRef.current;
+    const nextUrl = getBestMediaUrl(photo);
+    if (prev && prev.id !== photo.id) {
+      setOutgoingSlide(prev);
+      const timer = window.setTimeout(() => setOutgoingSlide(null), 880);
+      prevSlideRef.current = {
+        id: photo.id,
+        url: nextUrl,
+        caption: photo.caption || 'Wedding moment',
+      };
+      return () => window.clearTimeout(timer);
+    }
+
+    prevSlideRef.current = {
+      id: photo.id,
+      url: nextUrl,
+      caption: photo.caption || 'Wedding moment',
+    };
+  }, [photo?.id, photo?.mediaType, slideshowActive]);
+
+  useEffect(() => {
     setShowRequestForm(false);
     setRemovalReason('');
     setAdminNote('');
     setTagInput('');
     setActionError('');
+    setHeroNotice('');
+    setUpscaleProgress(0);
+    setQualityView('best');
     setRotationDeg(0);
   }, [photoId]);
 
@@ -320,6 +385,13 @@ export function LightboxModal({
   const hasNext = photos.length > 1;
   const isUploader = Boolean(user && user.uid === photo.uploaderUid);
   const isFavorited = favoritedPhotoIds.has(photo.id);
+  const hasUpscaled = Boolean(photo.upscaledUrl);
+  const showingOriginal = qualityView === 'original' && hasUpscaled;
+  const activeMediaUrl = showingOriginal ? photo.imageUrl : getBestMediaUrl(photo);
+  const activeDims = showingOriginal
+    ? { width: photo.width, height: photo.height }
+    : getBestMediaDimensions(photo);
+  const activeQualityLabel = showingOriginal ? 'Original' : getQualityBadgeLabel(photo);
 
   const rotateLeft = () =>
     setRotationDeg((prev) => ((prev + 270) % 360) as 0 | 90 | 180 | 270);
@@ -341,11 +413,33 @@ export function LightboxModal({
     setDownloading(true);
     setActionError('');
     try {
-      await downloadSinglePhoto(photo);
+      await downloadSinglePhoto(photo, showingOriginal);
     } catch (err) {
       setActionError(err instanceof Error ? err.message : 'Unable to download photograph.');
     } finally {
       setDownloading(false);
+    }
+  };
+
+  const handleUpscaleMedia = async () => {
+    if (!user || isPreviewOnly || upscaling || (!isAdmin && !isUploader)) return;
+    setUpscaling(true);
+    setUpscaleProgress(photo.mediaType === 'video' ? 5 : 40);
+    setActionError('');
+    try {
+      await upscaleExistingMediaItem({
+        user,
+        photo,
+        targetPreset: 'uhd',
+        onProgress: (pct) => setUpscaleProgress(pct),
+      });
+      setQualityView('best');
+    } catch (err) {
+      setActionError(
+        err instanceof Error ? err.message : 'Unable to upscale media to highest quality.'
+      );
+    } finally {
+      setUpscaling(false);
     }
   };
 
@@ -362,6 +456,52 @@ export function LightboxModal({
       setActionError(err instanceof Error ? err.message : 'Unable to update Couple’s Pick.');
     } finally {
       setTogglingFeatured(false);
+    }
+  };
+
+  const handleUpdateFocalPosition = async (focalPosition: FocalPosition) => {
+    if (!user || isPreviewOnly || savingFocal || (!isAdmin && !isUploader)) return;
+    setSavingFocal(true);
+    setActionError('');
+    try {
+      await updatePhotoFocalPosition({
+        photoId: photo.id,
+        focalPosition,
+      });
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : 'Unable to adjust grid framing.');
+    } finally {
+      setSavingFocal(false);
+    }
+  };
+
+  const handleUseInHero = async () => {
+    if (!user || !isAdmin || !album || settingHero) return;
+    setSettingHero(true);
+    setActionError('');
+    setHeroNotice('');
+    try {
+      if (photo.mediaType === 'video') {
+        await updateAlbumHeroMedia({
+          album,
+          heroMediaType: 'video',
+          heroVideoUrl: activeMediaUrl,
+          heroFocalPosition: photo.focalPosition || 'top',
+        });
+        setHeroNotice('Set as Hero Video');
+      } else {
+        await updateAlbumHeroMedia({
+          album,
+          heroMediaType: 'photo',
+          coverImageUrl: activeMediaUrl,
+          heroFocalPosition: photo.focalPosition || 'top',
+        });
+        setHeroNotice('Set as Hero Picture');
+      }
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : 'Unable to update hero showcase.');
+    } finally {
+      setSettingHero(false);
     }
   };
 
@@ -519,8 +659,8 @@ export function LightboxModal({
         >
           {photo.mediaType === 'video' ? (
             <video
-              key={photo.id}
-              src={photo.imageUrl}
+              key={`${photo.id}-${showingOriginal ? 'orig' : 'best'}`}
+              src={activeMediaUrl}
               poster={photo.thumbnailUrl || undefined}
               controls
               autoPlay
@@ -529,25 +669,56 @@ export function LightboxModal({
               className="max-h-full max-w-full object-contain"
             />
           ) : (
-            <ResilientImage
-              key={photo.id}
-              src={photo.imageUrl}
-              alt={photo.caption || 'Wedding moment'}
-              fallbackTitle={photo.caption}
-              className={`object-contain select-none transition-transform duration-300 ease-out ${
-                rotationDeg === 90
-                  ? slideshowActive
-                    ? 'rotate-90 max-w-[78vh] max-h-[78vw]'
-                    : 'rotate-90 max-w-[60vh] max-h-[68vw] lg:max-w-[64vh] lg:max-h-[44vw]'
-                  : rotationDeg === 180
-                    ? 'rotate-180 max-h-full max-w-full'
-                    : rotationDeg === 270
-                      ? slideshowActive
-                        ? 'rotate-[270deg] max-w-[78vh] max-h-[78vw]'
-                        : 'rotate-[270deg] max-w-[60vh] max-h-[68vw] lg:max-w-[64vh] lg:max-h-[44vw]'
-                      : 'rotate-0 max-h-full max-w-full'
-              }`}
-            />
+            <div className="relative w-full h-full flex items-center justify-center overflow-hidden">
+              {slideshowActive && outgoingSlide && (
+                <div
+                  key={`outgoing-${outgoingSlide.id}`}
+                  aria-hidden="true"
+                  className="absolute inset-0 flex items-center justify-center pointer-events-none opacity-0 transition-opacity duration-700"
+                >
+                  <img
+                    src={outgoingSlide.url}
+                    alt=""
+                    className="max-h-full max-w-full object-contain select-none"
+                  />
+                </div>
+              )}
+              <div
+                key={`stage-${photo.id}-${showingOriginal ? 'orig' : 'best'}`}
+                className={`relative w-full h-full flex items-center justify-center ${
+                  slideshowActive ? 'animate-cinematic-fade' : ''
+                }`}
+              >
+                <div
+                  className={`w-full h-full flex items-center justify-center ${
+                    slideshowActive && rotationDeg === 0
+                      ? `${currentIndex % 2 === 0 ? 'animate-ken-burns-a' : 'animate-ken-burns-b'} ${
+                          slideshowPaused ? 'animate-ken-burns-paused' : ''
+                        }`
+                      : ''
+                  }`}
+                >
+                  <ResilientImage
+                    src={activeMediaUrl}
+                    alt={photo.caption || 'Wedding moment'}
+                    fallbackTitle={photo.caption}
+                    className={`object-contain select-none transition-transform duration-300 ease-out ${
+                      rotationDeg === 90
+                        ? slideshowActive
+                          ? 'rotate-90 max-w-[78vh] max-h-[78vw]'
+                          : 'rotate-90 max-w-[60vh] max-h-[68vw] lg:max-w-[64vh] lg:max-h-[44vw]'
+                        : rotationDeg === 180
+                          ? 'rotate-180 max-h-full max-w-full'
+                          : rotationDeg === 270
+                            ? slideshowActive
+                              ? 'rotate-[270deg] max-w-[78vh] max-h-[78vw]'
+                              : 'rotate-[270deg] max-w-[60vh] max-h-[68vw] lg:max-w-[64vh] lg:max-h-[44vw]'
+                            : 'rotate-0 max-h-full max-w-full'
+                    }`}
+                  />
+                </div>
+              </div>
+            </div>
           )}
 
           {/* Top Bar inside Media Stage */}
@@ -835,8 +1006,16 @@ export function LightboxModal({
                   <span className="truncate">{photo.uploaderName}</span>
                   <span aria-hidden="true">·</span>
                   <span className="tabular-nums">
-                    {photo.width}×{photo.height}
+                    {activeDims.width}×{activeDims.height}
                   </span>
+                  {activeQualityLabel && (
+                    <>
+                      <span aria-hidden="true">·</span>
+                      <span className="font-medium text-[#1B4332] dark:text-[#74C69D]">
+                        {activeQualityLabel}
+                      </span>
+                    </>
+                  )}
                 </div>
                 <p className="font-serif text-xl text-[#18181B] dark:text-[#F4F4F5] mt-2 leading-snug">
                   {photo.caption || 'Shared Wedding Moment'}
@@ -909,8 +1088,42 @@ export function LightboxModal({
                     className="h-9 px-3 rounded-lg text-xs font-medium inline-flex items-center gap-1.5 bg-[#FAF9F6] dark:bg-[#1C1C20] border border-[#E7E5E0] dark:border-[#27272A] text-[#18181B] dark:text-[#F4F4F5] hover:border-[#1B4332] dark:hover:border-[#74C69D] transition-colors whitespace-nowrap shrink-0 disabled:opacity-50"
                   >
                     <Download className="w-3.5 h-3.5 text-[#1B4332] dark:text-[#74C69D]" aria-hidden="true" />
-                    {downloading ? 'Saving...' : 'Save'}
+                    {downloading ? 'Saving...' : hasUpscaled && !showingOriginal ? 'Save 4K' : 'Save'}
                   </button>
+
+                  {!isPreviewOnly && user && (isAdmin || isUploader) && !hasUpscaled && (
+                    <button
+                      type="button"
+                      onClick={() => void handleUpscaleMedia()}
+                      disabled={upscaling}
+                      className="h-9 px-3 rounded-lg text-xs font-medium inline-flex items-center gap-1.5 bg-[#1B4332] dark:bg-[#2D6A4F] text-white hover:bg-[#143326] dark:hover:bg-[#245740] disabled:opacity-60 transition-colors whitespace-nowrap shrink-0 tabular-nums"
+                    >
+                      <Sparkles className="w-3.5 h-3.5" aria-hidden="true" />
+                      {upscaling
+                        ? photo.mediaType === 'video'
+                          ? `Upscaling ${upscaleProgress}%...`
+                          : 'Upscaling 4K...'
+                        : 'Upscale Quality'}
+                    </button>
+                  )}
+
+                  {hasUpscaled && (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setQualityView((prev) => (prev === 'best' ? 'original' : 'best'))
+                      }
+                      aria-pressed={!showingOriginal}
+                      className={`h-9 px-3 rounded-lg text-xs font-medium inline-flex items-center gap-1.5 border transition-colors whitespace-nowrap shrink-0 ${
+                        !showingOriginal
+                          ? 'bg-[#EEF5F0] dark:bg-[#1B4332]/30 border-[#B7D7C4] dark:border-[#2D6A4F] text-[#1B4332] dark:text-[#74C69D]'
+                          : 'bg-[#FAF9F6] dark:bg-[#1C1C20] border-[#E7E5E0] dark:border-[#27272A] text-[#18181B] dark:text-[#F4F4F5]'
+                      }`}
+                    >
+                      <Sparkles className="w-3.5 h-3.5" aria-hidden="true" />
+                      {showingOriginal ? 'Original (View 4K)' : '4K UHD (Compare)'}
+                    </button>
+                  )}
 
                   {isAdmin && !isPreviewOnly && (
                     <button
@@ -932,6 +1145,20 @@ export function LightboxModal({
                     </button>
                   )}
 
+                  {isAdmin && album && (
+                    <button
+                      type="button"
+                      onClick={() => void handleUseInHero()}
+                      disabled={settingHero}
+                      className="h-9 px-3 rounded-lg text-xs font-medium inline-flex items-center gap-1.5 bg-[#FAF9F6] dark:bg-[#1C1C20] border border-[#E7E5E0] dark:border-[#27272A] text-[#18181B] dark:text-[#F4F4F5] hover:border-[#1B4332] dark:hover:border-[#74C69D] disabled:opacity-50 transition-colors whitespace-nowrap shrink-0"
+                    >
+                      <ImageIcon className="w-3.5 h-3.5 text-[#1B4332] dark:text-[#74C69D]" aria-hidden="true" />
+                      {settingHero
+                        ? 'Updating...'
+                        : heroNotice || (photo.mediaType === 'video' ? 'Set Hero Video' : 'Set Hero Picture')}
+                    </button>
+                  )}
+
                   <span className="text-xs text-[#71717A] dark:text-[#A1A1AA]">
                     {isPreviewOnly ? 'Preview' : formatTimestamp(photo.createdAtMs)}
                   </span>
@@ -947,8 +1174,47 @@ export function LightboxModal({
               </button>
             </div>
 
-            {/* Real-Time Comments & Guest Tagging */}
+            {/* Real-Time Comments, Framing & Guest Tagging */}
             <div className="flex-1 overflow-y-auto px-6 py-4 space-y-5">
+              {!isPreviewOnly && (isAdmin || isUploader) && (
+                <div className="pb-4 border-b border-[#F2EFE9] dark:border-[#27272A] space-y-2">
+                  <div className="flex items-center justify-between gap-2">
+                    <h3 className="text-xs font-semibold text-[#18181B] dark:text-[#F4F4F5]">
+                      Home Grid Framing
+                    </h3>
+                    <span className="text-[11px] text-[#71717A] dark:text-[#A1A1AA]">
+                      Adjust visible body region
+                    </span>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    {(
+                      [
+                        { id: 'top', label: 'Upper Body' },
+                        { id: 'center', label: 'Center' },
+                        { id: 'bottom', label: 'Lower Body' },
+                      ] as const
+                    ).map((opt) => {
+                      const activeFocal = (photo.focalPosition || 'top') === opt.id;
+                      return (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          disabled={savingFocal}
+                          onClick={() => void handleUpdateFocalPosition(opt.id)}
+                          className={`px-3 py-1.5 text-xs font-medium rounded-lg border transition-colors whitespace-nowrap ${
+                            activeFocal
+                              ? 'bg-[#1B4332] dark:bg-[#2D6A4F] border-[#1B4332] dark:border-[#2D6A4F] text-white'
+                              : 'bg-[#FAF9F6] dark:bg-[#1C1C20] border-[#E7E5E0] dark:border-[#27272A] text-[#52525B] dark:text-[#A1A1AA] hover:text-[#18181B] dark:hover:text-[#F4F4F5]'
+                          }`}
+                        >
+                          {opt.label}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+
               {!isPreviewOnly && (
                 <div className="pb-4 border-b border-[#F2EFE9] dark:border-[#27272A] space-y-2.5">
                   <h3 className="text-xs font-semibold text-[#18181B] dark:text-[#F4F4F5] flex items-center gap-2">

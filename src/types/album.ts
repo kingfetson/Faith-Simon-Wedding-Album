@@ -45,8 +45,92 @@ export const CHAPTER_LABEL_MAP: Record<WeddingChapter, string> = {
   portraits: 'Portraits',
 };
 
+export const STORYBOOK_CHAPTER_ORDER: WeddingChapter[] = [
+  'ceremony',
+  'cocktail',
+  'dinner',
+  'dancing',
+  'portraits',
+];
+
+export const STORYBOOK_CHAPTER_META: Record<
+  WeddingChapter,
+  { roman: string; title: string; timeLabel: string; quote: string }
+> = {
+  ceremony: {
+    roman: 'Chapter I',
+    title: 'The Ceremony',
+    timeLabel: '4:00 PM',
+    quote: 'Quiet anticipation, whispered vows, and afternoon light beneath the olive trees.',
+  },
+  cocktail: {
+    roman: 'Chapter II',
+    title: 'Cocktail Hour',
+    timeLabel: '5:30 PM',
+    quote: 'Courtyard embraces, acoustic strings, and raised coupe glasses at golden hour.',
+  },
+  dinner: {
+    roman: 'Chapter III',
+    title: 'Candlelit Dinner',
+    timeLabel: '7:00 PM',
+    quote: 'Long terrace tables dressed in white garden roses, olive branches, and warm toasts.',
+  },
+  dancing: {
+    roman: 'Chapter IV',
+    title: 'First Dance & Celebration',
+    timeLabel: '9:00 PM',
+    quote: 'Lantern glow inside the glasshouse before the dance floor came alive.',
+  },
+  portraits: {
+    roman: 'Chapter V',
+    title: 'Portraits & Midnight Sparklers',
+    timeLabel: 'Evening – Midnight',
+    quote: 'Quiet portraits together and a final corridor of sparklers beneath Tuscan stars.',
+  },
+};
+
 export type MediaType = 'photo' | 'video';
 export type MediaSortOption = 'newest' | 'most_favorited' | 'most_discussed';
+export type FocalPosition = 'top' | 'center' | 'bottom';
+export type HeroMediaType = 'photo' | 'video' | 'none';
+export type QualityTier = 'standard' | 'hd_upscaled' | 'uhd_4k';
+export type GalleryFrameStyle = 'champagne' | 'passe_partout' | 'polaroid' | 'colorful';
+
+export function getFocalObjectClass(position?: FocalPosition): string {
+  if (position === 'center') return 'object-center';
+  if (position === 'bottom') return 'object-bottom';
+  return 'object-[50%_18%]';
+}
+
+export function getBestMediaUrl(
+  photo: Pick<PhotoRecord, 'imageUrl' | 'upscaledUrl'>
+): string {
+  return photo.upscaledUrl || photo.imageUrl;
+}
+
+export function getBestMediaDimensions(
+  photo: Pick<PhotoRecord, 'width' | 'height' | 'upscaledWidth' | 'upscaledHeight'>
+): { width: number; height: number } {
+  return {
+    width: photo.upscaledWidth || photo.width,
+    height: photo.upscaledHeight || photo.height,
+  };
+}
+
+export function getQualityBadgeLabel(
+  photo: Pick<PhotoRecord, 'qualityTier' | 'upscaledUrl' | 'upscaledWidth' | 'upscaledHeight' | 'width' | 'height'>
+): string {
+  if (!photo.upscaledUrl && (!photo.qualityTier || photo.qualityTier === 'standard')) {
+    return '';
+  }
+  const maxDim = Math.max(
+    photo.upscaledWidth || photo.width,
+    photo.upscaledHeight || photo.height
+  );
+  if (photo.qualityTier === 'uhd_4k' || maxDim >= 3200) return '4K UHD';
+  if (photo.qualityTier === 'hd_upscaled' || maxDim >= 1920) return 'HD+';
+  return 'Enhanced';
+}
 
 export interface PhotoRecord {
   id: string;
@@ -60,9 +144,14 @@ export interface PhotoRecord {
   width: number;
   height: number;
   isFeatured?: boolean;
+  focalPosition?: FocalPosition;
   mediaType?: MediaType;
   durationSeconds?: number;
   thumbnailUrl?: string;
+  upscaledUrl?: string;
+  upscaledWidth?: number;
+  upscaledHeight?: number;
+  qualityTier?: QualityTier;
   taggedNames?: string[];
   status: PhotoStatus;
   commentCount: number;
@@ -102,6 +191,9 @@ export interface AlbumRecord {
   title: string;
   subtitle: string;
   coverImageUrl: string;
+  heroMediaType?: HeroMediaType;
+  heroVideoUrl?: string;
+  heroFocalPosition?: FocalPosition;
   passcodeEnabled: boolean;
   passcodeSha256: string;
   seededHighlights: boolean;
@@ -162,7 +254,7 @@ export const CURATED_HIGHLIGHTS: Omit<PhotoRecord, 'uploaderUid' | 'createdAtMs'
     imageUrl: '/src/assets/images/moment_champagne_toast_1796663452971.jpg',
     caption: 'Friends raising coupe glasses around the courtyard champagne tower just as the bistro lights came on.',
     chapter: 'cocktail',
-    uploaderName: 'Elena & Marcus (Hosts)',
+    uploaderName: 'Faith & Simon (Hosts)',
     uploaderAvatar: '',
     width: 1600,
     height: 1200,
@@ -178,7 +270,7 @@ export const CURATED_HIGHLIGHTS: Omit<PhotoRecord, 'uploaderUid' | 'createdAtMs'
     imageUrl: '/src/assets/images/moment_first_dance_1796663453605.jpg',
     caption: 'Our first dance inside the glasshouse conservatory surrounded by family.',
     chapter: 'dancing',
-    uploaderName: 'Elena & Marcus (Hosts)',
+    uploaderName: 'Faith & Simon (Hosts)',
     uploaderAvatar: '',
     width: 1200,
     height: 1600,
@@ -194,7 +286,7 @@ export const CURATED_HIGHLIGHTS: Omit<PhotoRecord, 'uploaderUid' | 'createdAtMs'
     imageUrl: '/src/assets/images/moment_dinner_tablescape_1796663453215.jpg',
     caption: 'Candlelit long table dinner on the terrace with wild white ranunculus and olive branches.',
     chapter: 'dinner',
-    uploaderName: 'Elena & Marcus (Hosts)',
+    uploaderName: 'Faith & Simon (Hosts)',
     uploaderAvatar: '',
     width: 1600,
     height: 1200,
@@ -210,7 +302,7 @@ export const CURATED_HIGHLIGHTS: Omit<PhotoRecord, 'uploaderUid' | 'createdAtMs'
     imageUrl: '/src/assets/images/moment_sparkler_exit_1796663455026.jpg',
     caption: 'Walking out through a corridor of sparklers and laughter at midnight.',
     chapter: 'portraits',
-    uploaderName: 'Elena & Marcus (Hosts)',
+    uploaderName: 'Faith & Simon (Hosts)',
     uploaderAvatar: '',
     width: 1200,
     height: 1600,

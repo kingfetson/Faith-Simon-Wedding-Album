@@ -20,13 +20,18 @@ import {
   Clock,
   Feather,
   Film,
+  Frame,
   Heart,
   Lock,
   MessageSquare,
   Moon,
+  Pause,
   Play,
   Plus,
+  Repeat,
+  RotateCcw,
   Search,
+  Settings,
   ShieldCheck,
   Sparkles,
   Star,
@@ -36,6 +41,8 @@ import {
   User as UserIcon,
   Users,
   Video,
+  Volume2,
+  VolumeX,
   X,
 } from 'lucide-react';
 import { GuestbookPrintModal } from './components/GuestbookPrintModal';
@@ -43,12 +50,21 @@ import {
   GuestProfileModal,
   type ProfileTarget,
 } from './components/GuestProfileModal';
-import { HostConsoleModal } from './components/HostConsoleModal';
+import { HeaderMusicPlayer } from './components/HeaderMusicPlayer';
+import {
+  HostConsoleModal,
+  type HostConsoleTab,
+} from './components/HostConsoleModal';
 import { LightboxModal } from './components/LightboxModal';
+import { MonogramCrest } from './components/MonogramCrest';
 import { OfflineIndicator } from './components/OfflineIndicator';
 import { PWAInstallButton } from './components/PWAInstallButton';
 import { ReceptionWallModal } from './components/ReceptionWallModal';
 import { ResilientImage } from './components/ResilientImage';
+import {
+  RomanticConfetti,
+  type CelebrationBurst,
+} from './components/RomanticConfetti';
 import { UploadModal } from './components/UploadModal';
 import {
   auth,
@@ -72,23 +88,45 @@ import {
   CHAPTER_OPTIONS,
   CURATED_HIGHLIGHTS,
   FIELD_LIMITS,
+  getBestMediaDimensions,
+  getBestMediaUrl,
+  getFocalObjectClass,
+  getQualityBadgeLabel,
   HERO_COVER_IMAGE,
+  STORYBOOK_CHAPTER_META,
+  STORYBOOK_CHAPTER_ORDER,
   type AlbumRecord,
+  type FocalPosition,
+  type GalleryFrameStyle,
   type GuestbookWishRecord,
+  type HeroMediaType,
   type MediaSortOption,
   type PhotoRecord,
+  type QualityTier,
   type RemovalRequestRecord,
   type WeddingChapter,
 } from './types/album';
+import { ambientAudio } from './utils/ambientAudio';
 
 const THEME_STORAGE_KEY = 'wedding-album-theme';
 const PASSCODE_STORAGE_KEY = 'wedding-passcode-hash';
+const FRAME_STYLE_STORAGE_KEY = 'wedding-gallery-frame-style';
+
+const FRAME_STYLE_OPTIONS: { id: GalleryFrameStyle; label: string }[] = [
+  { id: 'champagne', label: 'Champagne Gold' },
+  { id: 'passe_partout', label: 'Cream Linen Mat' },
+  { id: 'polaroid', label: 'Classic Polaroid' },
+  { id: 'colorful', label: 'Vibrant Border' },
+];
 
 const DEFAULT_ALBUM: AlbumRecord = {
   id: ALBUM_ID,
   title: 'Faith & Simon',
   subtitle: 'Villa Cortona · September 19, 2026',
   coverImageUrl: HERO_COVER_IMAGE,
+  heroMediaType: 'photo',
+  heroVideoUrl: '',
+  heroFocalPosition: 'top',
   passcodeEnabled: false,
   passcodeSha256: '',
   seededHighlights: false,
@@ -160,6 +198,22 @@ export default function App() {
 
   const [activeChapter, setActiveChapter] = useState<WeddingChapter | 'all'>('all');
   const [sortBy, setSortBy] = useState<MediaSortOption>('newest');
+  const [frameStyle, setFrameStyle] = useState<GalleryFrameStyle>(() => {
+    try {
+      const saved = localStorage.getItem(FRAME_STYLE_STORAGE_KEY);
+      if (
+        saved === 'champagne' ||
+        saved === 'passe_partout' ||
+        saved === 'polaroid' ||
+        saved === 'colorful'
+      ) {
+        return saved;
+      }
+    } catch {
+      // Ignore storage errors
+    }
+    return 'champagne';
+  });
   const [showFavoritesOnly, setShowFavoritesOnly] = useState(false);
   const [photoSearchQuery, setPhotoSearchQuery] = useState('');
   const [videoSearchQuery, setVideoSearchQuery] = useState('');
@@ -177,11 +231,18 @@ export default function App() {
   const [showUploadModal, setShowUploadModal] = useState(false);
   const [uploadInitialMode, setUploadInitialMode] = useState<'photo' | 'video'>('photo');
   const [showHostConsole, setShowHostConsole] = useState(false);
+  const [hostConsoleTab, setHostConsoleTab] = useState<HostConsoleTab>('consent');
   const [showGuestbookModal, setShowGuestbookModal] = useState(false);
   const [showReceptionWall, setShowReceptionWall] = useState(false);
   const [selectedPhotoId, setSelectedPhotoId] = useState<string | null>(null);
   const [launchSlideshow, setLaunchSlideshow] = useState(false);
   const [profileTarget, setProfileTarget] = useState<ProfileTarget | null>(null);
+
+  // Hero video playback state
+  const heroVideoRef = useRef<HTMLVideoElement | null>(null);
+  const [heroVideoPlaying, setHeroVideoPlaying] = useState(true);
+  const [heroVideoMuted, setHeroVideoMuted] = useState(true);
+  const [heroVideoLoop, setHeroVideoLoop] = useState(true);
 
   // Guestbook Wish composer state
   const [wishRelationship, setWishRelationship] = useState('');
@@ -189,15 +250,42 @@ export default function App() {
   const [submittingWish, setSubmittingWish] = useState(false);
   const [wishError, setWishError] = useState('');
   const [deletingWishId, setDeletingWishId] = useState<string | null>(null);
+  const [celebrationBurst, setCelebrationBurst] = useState<CelebrationBurst | null>(null);
+
+  const triggerCelebration = (kind: CelebrationBurst['kind'], message: string) => {
+    setCelebrationBurst({
+      id: Date.now() + Math.floor(Math.random() * 1000),
+      kind,
+      message,
+    });
+  };
 
   const openUploadModal = (mode: 'photo' | 'video' = 'photo') => {
     setUploadInitialMode(mode);
     setShowUploadModal(true);
   };
 
+  const openHostConsole = (tab: HostConsoleTab = 'consent') => {
+    setHostConsoleTab(tab);
+    setShowHostConsole(true);
+  };
+
   useEffect(() => {
     document.documentElement.classList.toggle('dark', theme === 'dark');
   }, [theme]);
+
+  // Pause background soundtrack automatically while the hero video plays with sound
+  useEffect(() => {
+    const heroSoundActive =
+      album.heroMediaType === 'video' &&
+      Boolean(album.heroVideoUrl) &&
+      heroVideoPlaying &&
+      !heroVideoMuted;
+    ambientAudio.setSuppressed('hero-video', heroSoundActive);
+    return () => {
+      ambientAudio.setSuppressed('hero-video', false);
+    };
+  }, [album.heroMediaType, album.heroVideoUrl, heroVideoPlaying, heroVideoMuted]);
 
   const toggleTheme = () => {
     setTheme((prev) => {
@@ -209,6 +297,15 @@ export default function App() {
       }
       return next;
     });
+  };
+
+  const handleSelectFrameStyle = (next: GalleryFrameStyle) => {
+    setFrameStyle(next);
+    try {
+      localStorage.setItem(FRAME_STYLE_STORAGE_KEY, next);
+    } catch {
+      // Ignore storage failures
+    }
   };
 
   useEffect(() => {
@@ -255,6 +352,13 @@ export default function App() {
           rawTitle === 'Elena & Marcus' ? DEFAULT_ALBUM.title : rawTitle;
         const nextSubtitle = String(d.subtitle || DEFAULT_ALBUM.subtitle);
         const nextCover = String(d.coverImageUrl || HERO_COVER_IMAGE);
+        const nextHeroMediaType: HeroMediaType =
+          d.heroMediaType === 'video' || d.heroMediaType === 'none' ? d.heroMediaType : 'photo';
+        const nextHeroVideoUrl = String(d.heroVideoUrl || '');
+        const nextHeroFocal: FocalPosition =
+          d.heroFocalPosition === 'center' || d.heroFocalPosition === 'bottom'
+            ? d.heroFocalPosition
+            : 'top';
         const nextPasscodeEnabled = Boolean(d.passcodeEnabled);
         const nextPasscodeSha = String(d.passcodeSha256 || '');
         const nextSeeded = Boolean(d.seededHighlights);
@@ -264,6 +368,9 @@ export default function App() {
           title: nextTitle,
           subtitle: nextSubtitle,
           coverImageUrl: nextCover,
+          heroMediaType: nextHeroMediaType,
+          heroVideoUrl: nextHeroVideoUrl,
+          heroFocalPosition: nextHeroFocal,
           passcodeEnabled: nextPasscodeEnabled,
           passcodeSha256: nextPasscodeSha,
           seededHighlights: nextSeeded,
@@ -279,6 +386,9 @@ export default function App() {
             title: DEFAULT_ALBUM.title,
             subtitle: nextSubtitle,
             coverImageUrl: nextCover,
+            heroMediaType: nextHeroMediaType,
+            heroVideoUrl: nextHeroVideoUrl,
+            heroFocalPosition: nextHeroFocal,
             passcodeEnabled: nextPasscodeEnabled,
             passcodePlaintext: '',
             existingPasscodeSha256: nextPasscodeSha,
@@ -325,10 +435,21 @@ export default function App() {
             width: Number(d.width || 1200),
             height: Number(d.height || 900),
             isFeatured: Boolean(d.isFeatured),
+            focalPosition:
+              d.focalPosition === 'center' || d.focalPosition === 'bottom'
+                ? d.focalPosition
+                : 'top',
             mediaType: d.mediaType === 'video' ? 'video' : 'photo',
             durationSeconds:
               typeof d.durationSeconds === 'number' ? d.durationSeconds : undefined,
             thumbnailUrl: String(d.thumbnailUrl || ''),
+            upscaledUrl: typeof d.upscaledUrl === 'string' && d.upscaledUrl ? d.upscaledUrl : undefined,
+            upscaledWidth: typeof d.upscaledWidth === 'number' ? Number(d.upscaledWidth) : undefined,
+            upscaledHeight: typeof d.upscaledHeight === 'number' ? Number(d.upscaledHeight) : undefined,
+            qualityTier:
+              d.qualityTier === 'uhd_4k' || d.qualityTier === 'hd_upscaled' || d.qualityTier === 'standard'
+                ? (d.qualityTier as QualityTier)
+                : undefined,
             taggedNames: Array.isArray(d.taggedNames)
               ? d.taggedNames.filter((t): t is string => typeof t === 'string')
               : [],
@@ -520,6 +641,21 @@ export default function App() {
     return sortMediaItems(matched, sortBy);
   }, [chapterPhotos, trimmedPhotoSearch, sortBy]);
 
+  const showStorybookSections =
+    activeChapter === 'all' &&
+    sortBy === 'newest' &&
+    !trimmedPhotoSearch &&
+    !showFavoritesOnly;
+
+  const storybookPhotoChapters = useMemo(() => {
+    if (!showStorybookSections) return [];
+    return STORYBOOK_CHAPTER_ORDER.map((ch) => ({
+      chapter: ch,
+      meta: STORYBOOK_CHAPTER_META[ch],
+      items: filteredPhotos.filter((p) => p.chapter === ch),
+    })).filter((group) => group.items.length > 0);
+  }, [showStorybookSections, filteredPhotos]);
+
   const filteredVideos = useMemo(() => {
     const matched = !trimmedVideoSearch
       ? chapterVideos
@@ -619,6 +755,7 @@ export default function App() {
       });
       setWishRelationship('');
       setWishMessage('');
+      triggerCelebration('wish', `Thank you! Your wish was added to ${album.title}’s guestbook.`);
     } catch (err) {
       setWishError(err instanceof Error ? err.message : 'Could not post guestbook wish.');
     } finally {
@@ -722,17 +859,17 @@ export default function App() {
           printModalActive ? 'print:hidden' : ''
         }`}
       >
-        <div className="max-w-[1280px] mx-auto px-6 h-16 flex items-center justify-between gap-8">
+        <div className="max-w-[1280px] mx-auto px-4 sm:px-6 h-16 flex items-center justify-between gap-4 sm:gap-6">
           <a
             href="#top"
-            className="font-serif text-2xl font-medium tracking-tight text-[#18181B] dark:text-[#F4F4F5] whitespace-nowrap shrink-0"
+            className="font-serif text-xl sm:text-2xl font-medium tracking-tight text-[#18181B] dark:text-[#F4F4F5] whitespace-nowrap shrink-0"
           >
             {album.title}
           </a>
 
           <nav
             aria-label="Primary"
-            className="hidden md:flex items-center gap-6 text-sm font-medium text-[#52525B] dark:text-[#A1A1AA]"
+            className="hidden lg:flex items-center gap-6 text-sm font-medium text-[#52525B] dark:text-[#A1A1AA]"
           >
             <a
               href="#gallery"
@@ -766,22 +903,25 @@ export default function App() {
             </a>
           </nav>
 
-          <div className="shrink-0">
+          <div className="flex items-center gap-2 sm:gap-2.5 shrink-0">
+            <HeaderMusicPlayer />
+
             {user ? (
               <button
                 type="button"
                 onClick={() => openUploadModal('photo')}
-                className="px-4 py-2 text-xs font-medium bg-[#1B4332] dark:bg-[#2D6A4F] text-white rounded-lg hover:bg-[#143326] dark:hover:bg-[#245740] transition-colors inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
+                className="h-9 px-3.5 sm:px-4 text-xs font-medium bg-[#1B4332] dark:bg-[#2D6A4F] text-white rounded-lg hover:bg-[#143326] dark:hover:bg-[#245740] transition-colors inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
               >
                 <Plus className="w-3.5 h-3.5" aria-hidden="true" />
-                Upload Moment
+                <span className="hidden sm:inline">Upload Moment</span>
+                <span className="sm:hidden">Upload</span>
               </button>
             ) : (
               <button
                 type="button"
                 onClick={handleSignIn}
                 disabled={signingIn}
-                className="px-4 py-2 text-xs font-medium bg-[#1B4332] dark:bg-[#2D6A4F] text-white rounded-lg hover:bg-[#143326] dark:hover:bg-[#245740] disabled:opacity-60 transition-colors whitespace-nowrap shrink-0"
+                className="h-9 px-3.5 sm:px-4 text-xs font-medium bg-[#1B4332] dark:bg-[#2D6A4F] text-white rounded-lg hover:bg-[#143326] dark:hover:bg-[#245740] disabled:opacity-60 transition-colors whitespace-nowrap shrink-0"
               >
                 {signingIn ? 'Signing In...' : 'Sign In to Share'}
               </button>
@@ -792,99 +932,270 @@ export default function App() {
 
       <main id="top" className={printModalActive ? 'print:hidden' : ''}>
         {/* Editorial Split Hero */}
-        <section className="max-w-[1280px] mx-auto px-6 pt-10 pb-12">
-          <div className="grid grid-cols-1 lg:grid-cols-12 gap-8 items-stretch">
-            <div className="lg:col-span-5 flex flex-col justify-between py-2 lg:py-6">
-              <div>
-                <div className="flex items-center justify-between gap-3 mb-4">
-                  <p className="text-xs font-medium text-[#52525B] dark:text-[#A1A1AA]">
-                    {album.subtitle}
-                  </p>
-                  <button
-                    type="button"
-                    onClick={toggleTheme}
-                    aria-label={theme === 'dark' ? 'Switch to light mode' : 'Switch to dark mode'}
-                    className="px-3 py-1.5 text-xs font-medium rounded-lg bg-white dark:bg-[#141416] border border-[#E7E5E0] dark:border-[#27272A] text-[#18181B] dark:text-[#F4F4F5] hover:border-[#1B4332] dark:hover:border-[#74C69D] transition-colors inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
-                  >
-                    {theme === 'dark' ? (
-                      <>
-                        <Sun className="w-3.5 h-3.5 text-[#FCD34D]" aria-hidden="true" />
-                        Light Mode
-                      </>
-                    ) : (
-                      <>
-                        <Moon className="w-3.5 h-3.5 text-[#52525B]" aria-hidden="true" />
-                        Dark Mode
-                      </>
+        {(() => {
+          const heroMode: HeroMediaType = album.heroMediaType || 'photo';
+          const showHeroVideo = heroMode === 'video' && Boolean(album.heroVideoUrl);
+          const showHeroMedia = heroMode !== 'none';
+          const heroFocalClass = getFocalObjectClass(album.heroFocalPosition);
+
+          const toggleHeroPlay = () => {
+            const vid = heroVideoRef.current;
+            if (!vid) return;
+            if (vid.paused) {
+              void vid.play().catch(() => {});
+            } else {
+              vid.pause();
+            }
+          };
+
+          const toggleHeroMute = () => {
+            const vid = heroVideoRef.current;
+            setHeroVideoMuted((prev) => {
+              const next = !prev;
+              if (vid) vid.muted = next;
+              return next;
+            });
+          };
+
+          const restartHeroVideo = () => {
+            const vid = heroVideoRef.current;
+            if (!vid) return;
+            vid.currentTime = 0;
+            void vid.play().catch(() => {});
+          };
+
+          const toggleHeroLoop = () => {
+            const vid = heroVideoRef.current;
+            setHeroVideoLoop((prev) => {
+              const next = !prev;
+              if (vid) vid.loop = next;
+              return next;
+            });
+          };
+
+          return (
+            <section className="max-w-[1280px] mx-auto px-6 pt-10 pb-12">
+              <div className="grid grid-cols-1 lg:grid-cols-12 gap-8 items-stretch">
+                <div
+                  className={`${
+                    showHeroMedia ? 'lg:col-span-5' : 'lg:col-span-12 max-w-3xl'
+                  } flex flex-col justify-between py-2 lg:py-6`}
+                >
+                  <div>
+                    <div className="flex items-center justify-between gap-3 mb-5">
+                      <div className="flex items-center gap-3 min-w-0">
+                        <MonogramCrest
+                          title={album.title}
+                          variant="seal"
+                          size="md"
+                          className="shrink-0"
+                        />
+                        <div className="min-w-0">
+                          <p className="text-[11px] uppercase tracking-[0.18em] font-medium text-[#9E7B3B] dark:text-[#D4B475]">
+                            Wedding Keepsake
+                          </p>
+                          <p className="text-xs font-medium text-[#52525B] dark:text-[#A1A1AA] truncate">
+                            {album.subtitle}
+                          </p>
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={toggleTheme}
+                        aria-label={theme === 'dark' ? 'Switch to light mode' : 'Switch to dark mode'}
+                        className="px-3 py-1.5 text-xs font-medium rounded-lg bg-white dark:bg-[#141416] border border-[#E7E5E0] dark:border-[#27272A] text-[#18181B] dark:text-[#F4F4F5] hover:border-[#1B4332] dark:hover:border-[#74C69D] transition-colors inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
+                      >
+                        {theme === 'dark' ? (
+                          <>
+                            <Sun className="w-3.5 h-3.5 text-[#FCD34D]" aria-hidden="true" />
+                            Light Mode
+                          </>
+                        ) : (
+                          <>
+                            <Moon className="w-3.5 h-3.5 text-[#52525B]" aria-hidden="true" />
+                            Dark Mode
+                          </>
+                        )}
+                      </button>
+                    </div>
+                    <h1 className="font-serif text-[clamp(2.5rem,4.4vw,4rem)] leading-[1.06] tracking-tight text-[#18181B] dark:text-[#F4F4F5] text-balance mb-6">
+                      Every candid moment, gathered in one living album.
+                    </h1>
+                    <p className="text-base text-[#52525B] dark:text-[#A1A1AA] leading-relaxed max-w-md mb-8">
+                      Upload photographs from your camera roll, browse frames across every
+                      chapter of the day, and share guestbook notes in real time. Every
+                      shared photograph remains preserved unless the wedding hosts grant
+                      consent for removal.
+                    </p>
+
+                    <div className="flex flex-wrap items-center gap-4">
+                      {user ? (
+                        <button
+                          type="button"
+                          onClick={() => openUploadModal('photo')}
+                          className="px-6 py-3 text-sm font-medium bg-[#1B4332] dark:bg-[#2D6A4F] text-white rounded-lg hover:bg-[#143326] dark:hover:bg-[#245740] transition-colors inline-flex items-center gap-2 whitespace-nowrap shrink-0"
+                        >
+                          <Plus className="w-4 h-4" aria-hidden="true" />
+                          Share Photographs
+                        </button>
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={handleSignIn}
+                          disabled={signingIn}
+                          className="px-6 py-3 text-sm font-medium bg-[#1B4332] dark:bg-[#2D6A4F] text-white rounded-lg hover:bg-[#143326] dark:hover:bg-[#245740] disabled:opacity-60 transition-colors whitespace-nowrap shrink-0"
+                        >
+                          {signingIn ? 'Opening Google Sign-In...' : 'Join Album with Google'}
+                        </button>
+                      )}
+
+                      <a
+                        href="#gallery"
+                        className="px-4 py-3 text-sm font-medium text-[#18181B] dark:text-[#F4F4F5] hover:text-[#1B4332] dark:hover:text-[#74C69D] transition-colors whitespace-nowrap shrink-0"
+                      >
+                        Browse Gallery →
+                      </a>
+
+                      {isAdmin && !showHeroMedia && (
+                        <button
+                          type="button"
+                          onClick={() => openHostConsole('settings')}
+                          className="px-4 py-2.5 text-xs font-medium rounded-lg bg-white dark:bg-[#141416] border border-[#E7E5E0] dark:border-[#27272A] text-[#18181B] dark:text-[#F4F4F5] hover:border-[#1B4332] dark:hover:border-[#74C69D] transition-colors inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
+                        >
+                          <Settings className="w-3.5 h-3.5 text-[#1B4332] dark:text-[#74C69D]" aria-hidden="true" />
+                          Add Hero Photo or Video
+                        </button>
+                      )}
+                    </div>
+
+                    {authError && (
+                      <p className="mt-4 text-xs text-[#991B1B] dark:text-[#FCA5A5] bg-[#FEF2F2] dark:bg-[#450A0A]/40 border border-[#FECACA] dark:border-[#7F1D1D] rounded-lg px-3.5 py-2.5">
+                        {authError}
+                      </p>
                     )}
-                  </button>
-                </div>
-                <h1 className="font-serif text-[clamp(2.5rem,4.4vw,4rem)] leading-[1.06] tracking-tight text-[#18181B] dark:text-[#F4F4F5] text-balance mb-6">
-                  Every candid moment, gathered in one living album.
-                </h1>
-                <p className="text-base text-[#52525B] dark:text-[#A1A1AA] leading-relaxed max-w-md mb-8">
-                  Upload photographs from your camera roll, browse frames across every
-                  chapter of the day, and share guestbook notes in real time. Every
-                  shared photograph remains preserved unless the wedding hosts grant
-                  consent for removal.
-                </p>
+                  </div>
 
-                <div className="flex flex-wrap items-center gap-4">
-                  {user ? (
-                    <button
-                      type="button"
-                      onClick={() => openUploadModal('photo')}
-                      className="px-6 py-3 text-sm font-medium bg-[#1B4332] dark:bg-[#2D6A4F] text-white rounded-lg hover:bg-[#143326] dark:hover:bg-[#245740] transition-colors inline-flex items-center gap-2 whitespace-nowrap shrink-0"
-                    >
-                      <Plus className="w-4 h-4" aria-hidden="true" />
-                      Share Photographs
-                    </button>
-                  ) : (
-                    <button
-                      type="button"
-                      onClick={handleSignIn}
-                      disabled={signingIn}
-                      className="px-6 py-3 text-sm font-medium bg-[#1B4332] dark:bg-[#2D6A4F] text-white rounded-lg hover:bg-[#143326] dark:hover:bg-[#245740] disabled:opacity-60 transition-colors whitespace-nowrap shrink-0"
-                    >
-                      {signingIn ? 'Opening Google Sign-In...' : 'Join Album with Google'}
-                    </button>
-                  )}
-
-                  <a
-                    href="#gallery"
-                    className="px-4 py-3 text-sm font-medium text-[#18181B] dark:text-[#F4F4F5] hover:text-[#1B4332] dark:hover:text-[#74C69D] transition-colors whitespace-nowrap shrink-0"
-                  >
-                    Browse Gallery →
-                  </a>
+                  <div className="pt-8 mt-8 border-t border-[#E7E5E0] dark:border-[#27272A] text-xs text-[#52525B] dark:text-[#A1A1AA] flex items-center gap-2">
+                    <ShieldCheck
+                      className="w-4 h-4 text-[#1B4332] dark:text-[#74C69D] shrink-0"
+                      aria-hidden="true"
+                    />
+                    <span>Protected archive · Direct photo deletion disabled for guests</span>
+                  </div>
                 </div>
 
-                {authError && (
-                  <p className="mt-4 text-xs text-[#991B1B] dark:text-[#FCA5A5] bg-[#FEF2F2] dark:bg-[#450A0A]/40 border border-[#FECACA] dark:border-[#7F1D1D] rounded-lg px-3.5 py-2.5">
-                    {authError}
-                  </p>
+                {showHeroMedia && (
+                  <div className="lg:col-span-7">
+                    <div className="relative h-[360px] sm:h-[440px] lg:h-[520px] rounded-2xl overflow-hidden border border-[#E7E5E0] dark:border-[#27272A] bg-[#E6E2D8] dark:bg-[#1C1C20]">
+                      {showHeroVideo ? (
+                        <>
+                          <video
+                            ref={heroVideoRef}
+                            key={album.heroVideoUrl}
+                            src={album.heroVideoUrl}
+                            poster={album.coverImageUrl || undefined}
+                            autoPlay
+                            muted={heroVideoMuted}
+                            loop={heroVideoLoop}
+                            playsInline
+                            onPlay={() => setHeroVideoPlaying(true)}
+                            onPause={() => setHeroVideoPlaying(false)}
+                            onEnded={() => setHeroVideoPlaying(false)}
+                            className={`w-full h-full object-cover ${heroFocalClass}`}
+                          />
+
+                          {/* Hero Video Playback Controls */}
+                          <div className="absolute bottom-0 inset-x-0 bg-gradient-to-t from-black/80 via-black/35 to-transparent px-4 py-4 flex flex-wrap items-center justify-between gap-2">
+                            <div className="flex flex-wrap items-center gap-2">
+                              <button
+                                type="button"
+                                onClick={toggleHeroPlay}
+                                aria-label={heroVideoPlaying ? 'Pause hero video' : 'Play hero video'}
+                                className="h-9 px-3.5 rounded-lg bg-white text-[#18181B] hover:bg-white/90 text-xs font-medium inline-flex items-center gap-1.5 shadow-sm transition-colors whitespace-nowrap shrink-0"
+                              >
+                                {heroVideoPlaying ? (
+                                  <>
+                                    <Pause className="w-3.5 h-3.5" aria-hidden="true" />
+                                    Pause
+                                  </>
+                                ) : (
+                                  <>
+                                    <Play className="w-3.5 h-3.5 fill-current" aria-hidden="true" />
+                                    Play
+                                  </>
+                                )}
+                              </button>
+
+                              <button
+                                type="button"
+                                onClick={toggleHeroMute}
+                                aria-pressed={!heroVideoMuted}
+                                aria-label={heroVideoMuted ? 'Unmute hero video' : 'Mute hero video'}
+                                className="h-9 px-3 rounded-lg bg-black/70 text-white hover:bg-black text-xs font-medium inline-flex items-center gap-1.5 backdrop-blur-xs transition-colors whitespace-nowrap shrink-0"
+                              >
+                                {heroVideoMuted ? (
+                                  <>
+                                    <VolumeX className="w-3.5 h-3.5" aria-hidden="true" />
+                                    Unmute
+                                  </>
+                                ) : (
+                                  <>
+                                    <Volume2 className="w-3.5 h-3.5" aria-hidden="true" />
+                                    Sound On
+                                  </>
+                                )}
+                              </button>
+
+                              <button
+                                type="button"
+                                onClick={restartHeroVideo}
+                                aria-label="Replay hero video from start"
+                                className="h-9 px-3 rounded-lg bg-black/70 text-white hover:bg-black text-xs font-medium inline-flex items-center gap-1.5 backdrop-blur-xs transition-colors whitespace-nowrap shrink-0"
+                              >
+                                <RotateCcw className="w-3.5 h-3.5" aria-hidden="true" />
+                                Replay
+                              </button>
+
+                              <button
+                                type="button"
+                                onClick={toggleHeroLoop}
+                                aria-pressed={heroVideoLoop}
+                                aria-label={heroVideoLoop ? 'Disable hero video loop' : 'Enable hero video loop'}
+                                className={`h-9 px-3 rounded-lg text-xs font-medium inline-flex items-center gap-1.5 backdrop-blur-xs transition-colors whitespace-nowrap shrink-0 ${
+                                  heroVideoLoop
+                                    ? 'bg-[#1B4332] text-white hover:bg-[#143326]'
+                                    : 'bg-black/70 text-white hover:bg-black'
+                                }`}
+                              >
+                                <Repeat className="w-3.5 h-3.5" aria-hidden="true" />
+                                {heroVideoLoop ? 'Loop On' : 'Loop Off'}
+                              </button>
+                            </div>
+                          </div>
+                        </>
+                      ) : (
+                        <ResilientImage
+                          src={album.coverImageUrl || HERO_COVER_IMAGE}
+                          alt={`${album.title} wedding hero portrait`}
+                          fallbackTitle={album.title}
+                          className={`w-full h-full object-cover ${heroFocalClass}`}
+                        />
+                      )}
+
+                      {isAdmin && (
+                        <button
+                          type="button"
+                          onClick={() => openHostConsole('settings')}
+                          className="absolute top-3.5 right-3.5 z-10 h-9 px-3.5 rounded-lg bg-black/70 hover:bg-black text-white text-xs font-medium inline-flex items-center gap-1.5 backdrop-blur-xs transition-colors whitespace-nowrap shrink-0"
+                        >
+                          <Settings className="w-3.5 h-3.5" aria-hidden="true" />
+                          Change / Remove Hero
+                        </button>
+                      )}
+                    </div>
+                  </div>
                 )}
               </div>
-
-              <div className="pt-8 mt-8 border-t border-[#E7E5E0] dark:border-[#27272A] text-xs text-[#52525B] dark:text-[#A1A1AA] flex items-center gap-2">
-                <ShieldCheck
-                  className="w-4 h-4 text-[#1B4332] dark:text-[#74C69D] shrink-0"
-                  aria-hidden="true"
-                />
-                <span>Protected archive · Direct photo deletion disabled for guests</span>
-              </div>
-            </div>
-
-            <div className="lg:col-span-7">
-              <div className="h-[360px] sm:h-[440px] lg:h-[520px] rounded-2xl overflow-hidden border border-[#E7E5E0] dark:border-[#27272A] bg-[#E6E2D8] dark:bg-[#1C1C20]">
-                <ResilientImage
-                  src={album.coverImageUrl || HERO_COVER_IMAGE}
-                  alt={`${album.title} wedding hero portrait`}
-                  fallbackTitle={album.title}
-                  className="w-full h-full object-cover"
-                />
-              </div>
-            </div>
-          </div>
 
           {/* 4-Column Summary Strip below Hero Split */}
           <div className="mt-12 grid grid-cols-2 lg:grid-cols-4 gap-6 py-6 border-y border-[#E7E5E0] dark:border-[#27272A]">
@@ -914,6 +1225,8 @@ export default function App() {
             </div>
           </div>
         </section>
+          );
+        })()}
 
         {/* Workspace Filter & Role Toolbar */}
         <section id="chapters" className="max-w-[1280px] mx-auto px-6 pb-8">
@@ -1084,7 +1397,7 @@ export default function App() {
                 {isAdmin && (
                   <button
                     type="button"
-                    onClick={() => setShowHostConsole(true)}
+                    onClick={() => openHostConsole('consent')}
                     className="px-3.5 py-2 font-medium bg-[#18181B] dark:bg-[#F4F4F5] text-white dark:text-[#18181B] rounded-lg hover:bg-[#27272A] dark:hover:bg-white transition-colors inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 tabular-nums"
                   >
                     <ShieldCheck className="w-3.5 h-3.5" aria-hidden="true" />
@@ -1128,7 +1441,12 @@ export default function App() {
 
             <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">
               {featuredPhotos.slice(0, 3).map((photo, idx) => {
-                const frameClass = getPhotoFrameClass(photo.id, idx);
+                const spotlightOuter =
+                  frameStyle === 'colorful'
+                    ? `p-[3px] rounded-[18px] ${getPhotoFrameClass(photo.id, idx)}`
+                    : frameStyle === 'passe_partout'
+                      ? 'p-3 rounded-lg bg-[#F7F4EC] dark:bg-[#1C1B18] border border-[#DDD6C7] dark:border-[#2F2D28]'
+                      : 'p-[2px] rounded-[18px] bg-gradient-to-br from-[#F3E5AB] via-[#C9A96E] to-[#9E7B3B]';
                 return (
                   <button
                     key={`featured-${photo.id}`}
@@ -1137,19 +1455,30 @@ export default function App() {
                       setLaunchSlideshow(false);
                       setSelectedPhotoId(photo.id);
                     }}
-                    className={`group relative h-[284px] p-[3px] rounded-[18px] ${frameClass} shadow-sm text-left transition-transform duration-200 ease-out hover:-translate-y-2 hover:scale-[1.02] hover:shadow-xl focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#1B4332]`}
+                    className={`group relative h-[284px] ${spotlightOuter} shadow-[0_10px_28px_-14px_rgba(24,24,27,0.28)] text-left transition-transform duration-200 ease-out hover:-translate-y-2 hover:scale-[1.02] hover:shadow-xl focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#1B4332]`}
                   >
-                    <div className="relative w-full h-full p-[2px] rounded-[15px] bg-white dark:bg-[#141416]">
-                      <div className="relative w-full h-full rounded-[13px] overflow-hidden bg-[#F2EFE9] dark:bg-[#1C1C20]">
+                    <div
+                      className={`relative w-full h-full ${
+                        frameStyle === 'passe_partout'
+                          ? 'p-[1px] rounded-[3px] bg-[#D6CEBE] dark:bg-[#3A3731]'
+                          : 'p-[3px] rounded-[16px] bg-[#FAF8F3] dark:bg-[#141416]'
+                      }`}
+                    >
+                      <div
+                        className={`relative w-full h-full ${
+                          frameStyle === 'passe_partout' ? 'rounded-[2px]' : 'rounded-[13px]'
+                        } overflow-hidden bg-[#F2EFE9] dark:bg-[#1C1C20]`}
+                      >
                         <ResilientImage
-                          src={photo.imageUrl}
+                          src={getBestMediaUrl(photo)}
                           alt={photo.caption || 'Featured wedding highlight'}
                           fallbackTitle={photo.caption}
-                          className="w-full h-full object-cover transition-transform duration-300 group-hover:scale-[1.04]"
+                          className={`w-full h-full object-cover ${getFocalObjectClass(photo.focalPosition)} transition-transform duration-300 group-hover:scale-[1.04]`}
                         />
                         <div className="absolute inset-0 bg-gradient-to-t from-black/80 via-black/20 to-transparent flex flex-col justify-end p-5">
-                          <span className="text-xs font-medium text-white/80">
+                          <span className="text-xs font-medium text-white/85">
                             {CHAPTER_LABEL_MAP[photo.chapter]} · {photo.uploaderName}
+                            {getQualityBadgeLabel(photo) ? ` · ${getQualityBadgeLabel(photo)}` : ''}
                           </span>
                           <p className="font-serif text-xl text-white leading-snug mt-1 line-clamp-2">
                             {photo.caption || 'Featured Wedding Moment'}
@@ -1164,9 +1493,9 @@ export default function App() {
           </section>
         )}
 
-        {/* Photographs Grid (#gallery) */}
+        {/* Photographs Masonry Gallery (#gallery) */}
         <section id="gallery" className="max-w-[1280px] mx-auto px-6 pb-14">
-          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 mb-6">
+          <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4 mb-6">
             <div>
               <h2 className="font-serif text-2xl text-[#18181B] dark:text-[#F4F4F5]">
                 Photographs
@@ -1176,11 +1505,32 @@ export default function App() {
                   ? `${filteredPhotos.length} of ${chapterPhotos.length} photographs matching`
                   : `${filteredPhotos.length} ${
                       filteredPhotos.length === 1 ? 'photograph' : 'photographs'
-                    } in view`}
+                    } in ${showStorybookSections ? 'storybook timeline' : 'view'}`}
               </p>
             </div>
-            <div className="flex items-center gap-2.5 w-full sm:w-auto">
-              <div className="relative flex-1 sm:w-64">
+            <div className="flex flex-wrap items-center gap-2.5 w-full lg:w-auto">
+              <div className="relative inline-flex items-center">
+                <Frame
+                  className="w-3.5 h-3.5 text-[#9E7B3B] dark:text-[#D4B475] absolute left-3 pointer-events-none"
+                  aria-hidden="true"
+                />
+                <select
+                  value={frameStyle}
+                  onChange={(e) =>
+                    handleSelectFrameStyle(e.target.value as GalleryFrameStyle)
+                  }
+                  aria-label="Gallery picture frame style"
+                  className="h-9 pl-8 pr-3 text-xs font-medium rounded-lg bg-white dark:bg-[#141416] border border-[#E7E5E0] dark:border-[#27272A] text-[#18181B] dark:text-[#F4F4F5] hover:border-[#C9A96E] dark:hover:border-[#D4B475] focus:outline-none focus:border-[#1B4332] dark:focus:border-[#74C69D] transition-colors"
+                >
+                  {FRAME_STYLE_OPTIONS.map((opt) => (
+                    <option key={opt.id} value={opt.id}>
+                      Frame: {opt.label}
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              <div className="relative flex-1 sm:w-60 sm:flex-initial">
                 <Search
                   className="w-3.5 h-3.5 text-[#71717A] dark:text-[#A1A1AA] absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none"
                   aria-hidden="true"
@@ -1191,7 +1541,7 @@ export default function App() {
                   onChange={(e) => setPhotoSearchQuery(e.target.value)}
                   placeholder="Search name, tag, or caption..."
                   aria-label="Search photographs by uploader, tagged guest, or caption"
-                  className="w-full pl-8 pr-8 py-2 text-xs rounded-lg bg-white dark:bg-[#141416] border border-[#E7E5E0] dark:border-[#27272A] text-[#18181B] dark:text-[#F4F4F5] placeholder:text-[#71717A] dark:placeholder:text-[#71717A] focus:outline-none focus:border-[#1B4332] dark:focus:border-[#74C69D] transition-colors"
+                  className="w-full h-9 pl-8 pr-8 text-xs rounded-lg bg-white dark:bg-[#141416] border border-[#E7E5E0] dark:border-[#27272A] text-[#18181B] dark:text-[#F4F4F5] placeholder:text-[#71717A] dark:placeholder:text-[#71717A] focus:outline-none focus:border-[#1B4332] dark:focus:border-[#74C69D] transition-colors"
                 />
                 {photoSearchQuery && (
                   <button
@@ -1208,7 +1558,7 @@ export default function App() {
                 type="button"
                 disabled={!user && signingIn}
                 onClick={() => (user ? openUploadModal('photo') : void handleSignIn())}
-                className="px-3.5 py-2 text-xs font-medium rounded-lg bg-white dark:bg-[#141416] border border-[#E7E5E0] dark:border-[#27272A] text-[#18181B] dark:text-[#F4F4F5] hover:border-[#1B4332] dark:hover:border-[#74C69D] disabled:opacity-60 transition-colors inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
+                className="h-9 px-3.5 text-xs font-medium rounded-lg bg-white dark:bg-[#141416] border border-[#E7E5E0] dark:border-[#27272A] text-[#18181B] dark:text-[#F4F4F5] hover:border-[#1B4332] dark:hover:border-[#74C69D] disabled:opacity-60 transition-colors inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
               >
                 <Plus className="w-3.5 h-3.5 text-[#1B4332] dark:text-[#74C69D]" aria-hidden="true" />
                 {user ? 'Add Photos' : signingIn ? 'Signing In...' : 'Sign In to Add'}
@@ -1252,35 +1602,69 @@ export default function App() {
               </div>
             )
           ) : (
-            <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-4 gap-6">
-              {filteredPhotos.map((photo, idx) => {
+            (() => {
+              const renderPhotoCard = (photo: PhotoRecord, idx: number) => {
                 const isFavorited = favoritedPhotoIds.has(photo.id);
                 const isToggling = togglingFavoriteIds.has(photo.id);
-                const frameClass = getPhotoFrameClass(photo.id, idx);
+                const dims = getBestMediaDimensions(photo);
+
+                const outerFrameClass =
+                  frameStyle === 'colorful'
+                    ? `p-[3px] rounded-[18px] ${getPhotoFrameClass(photo.id, idx)} shadow-sm`
+                    : frameStyle === 'passe_partout'
+                      ? 'p-3.5 sm:p-4 rounded-lg bg-[#F7F4EC] dark:bg-[#1C1B18] border border-[#DDD6C7] dark:border-[#2F2D28] shadow-[0_12px_30px_-14px_rgba(24,24,27,0.24)]'
+                      : frameStyle === 'polaroid'
+                        ? 'p-2.5 pb-3.5 rounded-sm bg-[#FFFDF9] dark:bg-[#1D1C1A] border border-[#E6E0D4] dark:border-[#2F2C27] shadow-[0_12px_28px_-12px_rgba(0,0,0,0.28)]'
+                        : 'p-[2px] rounded-2xl bg-gradient-to-br from-[#F3E5AB] via-[#C9A96E] to-[#9E7B3B] shadow-[0_10px_28px_-14px_rgba(158,123,59,0.45)]';
+
+                const innerBezelClass =
+                  frameStyle === 'colorful'
+                    ? 'p-[2px] rounded-[15px] bg-white dark:bg-[#141416]'
+                    : frameStyle === 'passe_partout'
+                      ? 'p-[1px] rounded-[3px] bg-[#D6CEBE] dark:bg-[#3A3731] shadow-inner'
+                      : frameStyle === 'polaroid'
+                        ? ''
+                        : 'p-[5px] rounded-[14px] bg-[#FAF8F3] dark:bg-[#141416]';
+
+                const imageRadiusClass =
+                  frameStyle === 'colorful'
+                    ? 'rounded-[13px]'
+                    : frameStyle === 'passe_partout'
+                      ? 'rounded-[2px]'
+                      : frameStyle === 'polaroid'
+                        ? 'rounded-[2px] border border-[#ECE6DA] dark:border-[#2B2824]'
+                        : 'rounded-[10px]';
+
                 return (
-                  <article key={photo.id} className="group flex flex-col">
+                  <article key={photo.id} className="group flex flex-col break-inside-avoid mb-6">
                     <div
-                      className={`relative p-[3px] rounded-[18px] ${frameClass} shadow-sm transition-transform duration-200 ease-out group-hover:-translate-y-2 group-hover:scale-[1.03] group-hover:shadow-xl`}
+                      className={`relative ${outerFrameClass} transition-transform duration-200 ease-out group-hover:-translate-y-2 group-hover:scale-[1.02] group-hover:shadow-xl`}
                     >
-                      <div className="relative aspect-[4/3] w-full p-[2px] rounded-[15px] bg-white dark:bg-[#141416]">
-                        <div className="relative w-full h-full rounded-[13px] overflow-hidden bg-[#F2EFE9] dark:bg-[#1C1C20]">
+                      <div className={`relative w-full ${innerBezelClass}`}>
+                        <div
+                          className={`relative w-full ${imageRadiusClass} overflow-hidden bg-[#F2EFE9] dark:bg-[#1C1C20]`}
+                        >
                           <button
                             type="button"
                             onClick={() => {
                               setLaunchSlideshow(false);
                               setSelectedPhotoId(photo.id);
                             }}
-                            className="w-full h-full block text-left focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#1B4332]"
+                            className="w-full block text-left focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#1B4332]"
                           >
                             <ResilientImage
-                              src={photo.imageUrl}
+                              src={getBestMediaUrl(photo)}
                               alt={photo.caption || 'Wedding album moment'}
                               fallbackTitle={photo.caption}
-                              className="w-full h-full block object-cover transition-transform duration-200 group-hover:scale-[1.04]"
+                              width={dims.width}
+                              height={dims.height}
+                              className={`w-full h-auto block object-cover ${getFocalObjectClass(photo.focalPosition)} transition-transform duration-300 group-hover:scale-[1.03]`}
                             />
                             <div className="absolute inset-0 bg-gradient-to-t from-black/70 via-black/15 to-transparent opacity-0 group-hover:opacity-100 transition-opacity duration-200 flex items-end justify-between p-3.5">
                               <span className="text-xs font-medium text-white">
-                                View &amp; Rotate
+                                {getQualityBadgeLabel(photo)
+                                  ? `${getQualityBadgeLabel(photo)} · View`
+                                  : 'View & Rotate'}
                               </span>
                               <span className="text-xs text-white/90 inline-flex items-center gap-2.5 tabular-nums">
                                 <span className="inline-flex items-center gap-1">
@@ -1300,7 +1684,9 @@ export default function App() {
                             onClick={() => void handleToggleFavorite(photo)}
                             disabled={isToggling}
                             aria-pressed={isFavorited}
-                            aria-label={isFavorited ? 'Remove favorite bookmark' : 'Bookmark as favorite'}
+                            aria-label={
+                              isFavorited ? 'Remove favorite bookmark' : 'Bookmark as favorite'
+                            }
                             className={`absolute top-2.5 right-2.5 z-10 w-9 h-9 rounded-full flex items-center justify-center transition-colors shadow-xs focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-white ${
                               isFavorited
                                 ? 'bg-white text-[#E11D48]'
@@ -1313,84 +1699,170 @@ export default function App() {
                             />
                           </button>
                         </div>
+
+                        {frameStyle === 'polaroid' && (
+                          <div className="pt-3 px-1 space-y-1.5">
+                            <p className="font-serif italic text-[15px] text-[#27272A] dark:text-[#E4E4E7] leading-snug line-clamp-2">
+                              {photo.caption || 'Shared wedding moment'}
+                            </p>
+                            <div className="flex items-center justify-between gap-2 text-[11px] text-[#71717A] dark:text-[#A1A1AA]">
+                              <span className="truncate">
+                                {CHAPTER_LABEL_MAP[photo.chapter]} · {photo.uploaderName}
+                              </span>
+                              <span className="inline-flex items-center gap-2 shrink-0 tabular-nums">
+                                <span className="inline-flex items-center gap-0.5">
+                                  <Heart
+                                    className={`w-3 h-3 ${isFavorited ? 'fill-[#E11D48] text-[#E11D48]' : ''}`}
+                                    aria-hidden="true"
+                                  />
+                                  {photo.favoritesCount}
+                                </span>
+                                <span className="inline-flex items-center gap-0.5">
+                                  <MessageSquare className="w-3 h-3" aria-hidden="true" />
+                                  {photo.commentCount}
+                                </span>
+                              </span>
+                            </div>
+                          </div>
+                        )}
                       </div>
                     </div>
 
-                    <div className="pt-3 space-y-1">
-                      <div className="flex items-center justify-between gap-2 text-xs text-[#52525B] dark:text-[#A1A1AA]">
-                        <div className="flex items-center gap-1.5 min-w-0">
-                          <span className="font-medium text-[#18181B] dark:text-[#F4F4F5] shrink-0">
-                            {CHAPTER_LABEL_MAP[photo.chapter]}
-                          </span>
-                          <span aria-hidden="true">·</span>
-                          {!photo.isPreviewOnly ? (
+                    {frameStyle !== 'polaroid' && (
+                      <div className="pt-3 space-y-1">
+                        <div className="flex items-center justify-between gap-2 text-xs text-[#52525B] dark:text-[#A1A1AA]">
+                          <div className="flex items-center gap-1.5 min-w-0">
+                            <span className="font-medium text-[#18181B] dark:text-[#F4F4F5] shrink-0">
+                              {CHAPTER_LABEL_MAP[photo.chapter]}
+                            </span>
+                            <span aria-hidden="true">·</span>
+                            {!photo.isPreviewOnly ? (
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setProfileTarget({
+                                    uid: photo.uploaderUid,
+                                    name: photo.uploaderName,
+                                    avatar: photo.uploaderAvatar,
+                                  })
+                                }
+                                className="truncate hover:text-[#18181B] dark:hover:text-[#F4F4F5] hover:underline underline-offset-2 text-left"
+                              >
+                                {photo.uploaderName}
+                              </button>
+                            ) : (
+                              <span className="truncate">{photo.uploaderName}</span>
+                            )}
+                          </div>
+                          <div className="flex items-center gap-2.5 shrink-0 tabular-nums">
                             <button
                               type="button"
-                              onClick={() =>
-                                setProfileTarget({
-                                  uid: photo.uploaderUid,
-                                  name: photo.uploaderName,
-                                  avatar: photo.uploaderAvatar,
-                                })
-                              }
-                              className="truncate hover:text-[#18181B] dark:hover:text-[#F4F4F5] hover:underline underline-offset-2 text-left"
+                              onClick={() => void handleToggleFavorite(photo)}
+                              disabled={isToggling}
+                              aria-label={`${photo.favoritesCount} likes — toggle favorite`}
+                              className={`inline-flex items-center gap-1 transition-colors ${
+                                isFavorited
+                                  ? 'text-[#BE123C] dark:text-[#FDA4AF] font-medium'
+                                  : 'text-[#52525B] dark:text-[#A1A1AA] hover:text-[#18181B] dark:hover:text-[#F4F4F5]'
+                              }`}
                             >
-                              {photo.uploaderName}
+                              <Heart
+                                className={`w-3 h-3 ${isFavorited ? 'fill-[#E11D48] text-[#E11D48]' : ''}`}
+                                aria-hidden="true"
+                              />
+                              {photo.favoritesCount}
                             </button>
-                          ) : (
-                            <span className="truncate">{photo.uploaderName}</span>
-                          )}
+                            <span className="inline-flex items-center gap-1">
+                              <MessageSquare className="w-3 h-3" aria-hidden="true" />
+                              {photo.commentCount}
+                            </span>
+                          </div>
                         </div>
-                        <div className="flex items-center gap-2.5 shrink-0 tabular-nums">
-                          <button
-                            type="button"
-                            onClick={() => void handleToggleFavorite(photo)}
-                            disabled={isToggling}
-                            aria-label={`${photo.favoritesCount} likes — toggle favorite`}
-                            className={`inline-flex items-center gap-1 transition-colors ${
-                              isFavorited
-                                ? 'text-[#BE123C] dark:text-[#FDA4AF] font-medium'
-                                : 'text-[#52525B] dark:text-[#A1A1AA] hover:text-[#18181B] dark:hover:text-[#F4F4F5]'
-                            }`}
-                          >
-                            <Heart
-                              className={`w-3 h-3 ${isFavorited ? 'fill-[#E11D48] text-[#E11D48]' : ''}`}
+
+                        <p className="text-sm text-[#18181B] dark:text-[#F4F4F5] leading-snug line-clamp-2">
+                          {photo.caption || 'Shared wedding moment'}
+                        </p>
+
+                        {photo.taggedNames && photo.taggedNames.length > 0 && (
+                          <p className="text-xs text-[#52525B] dark:text-[#A1A1AA] inline-flex items-center gap-1.5 pt-0.5 truncate">
+                            <Users
+                              className="w-3 h-3 text-[#1B4332] dark:text-[#74C69D] shrink-0"
                               aria-hidden="true"
                             />
-                            {photo.favoritesCount}
-                          </button>
-                          <span className="inline-flex items-center gap-1">
-                            <MessageSquare className="w-3 h-3" aria-hidden="true" />
-                            {photo.commentCount}
-                          </span>
-                        </div>
+                            <span className="truncate">
+                              Featuring {photo.taggedNames.join(', ')}
+                            </span>
+                          </p>
+                        )}
+
+                        {photo.status === 'removal_requested' && (
+                          <p className="text-xs text-[#92400E] dark:text-[#FCD34D] inline-flex items-center gap-1.5 pt-0.5">
+                            <Clock className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                            Removal pending host consent
+                          </p>
+                        )}
                       </div>
-
-                      <p className="text-sm text-[#18181B] dark:text-[#F4F4F5] leading-snug line-clamp-2">
-                        {photo.caption || 'Shared wedding moment'}
-                      </p>
-
-                      {photo.taggedNames && photo.taggedNames.length > 0 && (
-                        <p className="text-xs text-[#52525B] dark:text-[#A1A1AA] inline-flex items-center gap-1.5 pt-0.5 truncate">
-                          <Users
-                            className="w-3 h-3 text-[#1B4332] dark:text-[#74C69D] shrink-0"
-                            aria-hidden="true"
-                          />
-                          <span className="truncate">Featuring {photo.taggedNames.join(', ')}</span>
-                        </p>
-                      )}
-
-                      {photo.status === 'removal_requested' && (
-                        <p className="text-xs text-[#92400E] dark:text-[#FCD34D] inline-flex items-center gap-1.5 pt-0.5">
-                          <Clock className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
-                          Removal pending host consent
-                        </p>
-                      )}
-                    </div>
+                    )}
                   </article>
                 );
-              })}
-            </div>
+              };
+
+              if (showStorybookSections && storybookPhotoChapters.length > 0) {
+                return (
+                  <div className="space-y-12">
+                    {storybookPhotoChapters.map((group) => (
+                      <div key={group.chapter} className="space-y-5">
+                        <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-2 pb-3 border-b border-[#C9A96E]/35 dark:border-[#27272A]">
+                          <div>
+                            <p className="text-[11px] uppercase tracking-[0.18em] font-medium text-[#9E7B3B] dark:text-[#D4B475]">
+                              {group.meta.roman} · {group.meta.timeLabel}
+                            </p>
+                            <h3 className="font-serif text-2xl text-[#18181B] dark:text-[#F4F4F5] mt-0.5">
+                              {group.meta.title}
+                            </h3>
+                            <p className="font-serif italic text-sm text-[#52525B] dark:text-[#A1A1AA] mt-0.5">
+                              “{group.meta.quote}”
+                            </p>
+                          </div>
+                          <span className="text-xs text-[#71717A] dark:text-[#A1A1AA] tabular-nums shrink-0">
+                            {group.items.length}{' '}
+                            {group.items.length === 1 ? 'photograph' : 'photographs'}
+                          </span>
+                        </div>
+
+                        <div className="columns-1 sm:columns-2 md:columns-3 lg:columns-4 gap-6">
+                          {group.items.map((photo, idx) => renderPhotoCard(photo, idx))}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                );
+              }
+
+              return (
+                <div className="space-y-5">
+                  {activeChapter !== 'all' && STORYBOOK_CHAPTER_META[activeChapter] && (
+                    <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-2 pb-3 border-b border-[#C9A96E]/35 dark:border-[#27272A]">
+                      <div>
+                        <p className="text-[11px] uppercase tracking-[0.18em] font-medium text-[#9E7B3B] dark:text-[#D4B475]">
+                          {STORYBOOK_CHAPTER_META[activeChapter].roman} ·{' '}
+                          {STORYBOOK_CHAPTER_META[activeChapter].timeLabel}
+                        </p>
+                        <h3 className="font-serif text-xl text-[#18181B] dark:text-[#F4F4F5] mt-0.5">
+                          {STORYBOOK_CHAPTER_META[activeChapter].title}
+                        </h3>
+                        <p className="font-serif italic text-sm text-[#52525B] dark:text-[#A1A1AA]">
+                          “{STORYBOOK_CHAPTER_META[activeChapter].quote}”
+                        </p>
+                      </div>
+                    </div>
+                  )}
+                  <div className="columns-1 sm:columns-2 md:columns-3 lg:columns-4 gap-6">
+                    {filteredPhotos.map((photo, idx) => renderPhotoCard(photo, idx))}
+                  </div>
+                </div>
+              );
+            })()
           )}
         </section>
 
@@ -1512,12 +1984,12 @@ export default function App() {
                         className="w-full h-full block text-left focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#1B4332]"
                       >
                         <video
-                          src={video.imageUrl}
+                          src={getBestMediaUrl(video)}
                           poster={video.thumbnailUrl || undefined}
                           preload="metadata"
                           muted
                           playsInline
-                          className="w-full h-full object-cover"
+                          className={`w-full h-full object-cover ${getFocalObjectClass(video.focalPosition)}`}
                         />
                         <div className="absolute inset-0 bg-black/25 group-hover:bg-black/40 transition-colors flex items-center justify-center">
                           <span className="w-12 h-12 rounded-full bg-white/95 text-[#18181B] flex items-center justify-center shadow-md group-hover:scale-105 transition-transform">
@@ -1526,6 +1998,7 @@ export default function App() {
                         </div>
                         <span className="absolute bottom-2.5 left-2.5 px-2 py-0.5 rounded bg-black/75 text-white text-[11px] font-medium tabular-nums">
                           {formatDuration(video.durationSeconds)}
+                          {getQualityBadgeLabel(video) ? ` · ${getQualityBadgeLabel(video)}` : ''}
                         </span>
                       </button>
 
@@ -1823,7 +2296,7 @@ export default function App() {
                   {isAdmin && (
                     <button
                       type="button"
-                      onClick={() => setShowHostConsole(true)}
+                      onClick={() => openHostConsole('consent')}
                       className="text-xs font-medium text-[#1B4332] dark:text-[#74C69D] hover:underline whitespace-nowrap"
                     >
                       Open Host Console →
@@ -1884,13 +2357,18 @@ export default function App() {
       </main>
 
       <footer
-        className={`border-t border-[#E7E5E0] dark:border-[#27272A] bg-[#FAF9F6] dark:bg-[#0B0B0C] py-8 ${
+        className={`border-t border-[#C9A96E]/35 dark:border-[#27272A] bg-[#FAF9F6] dark:bg-[#0B0B0C] py-9 ${
           printModalActive ? 'print:hidden' : ''
         }`}
       >
         <div className="max-w-[1280px] mx-auto px-6 flex flex-col sm:flex-row items-center justify-between gap-4 text-xs text-[#52525B] dark:text-[#A1A1AA]">
-          <span>{album.title} · Wedding Album · {album.subtitle}</span>
-          <span>Collaborative Wedding Album · Protected Archive</span>
+          <div className="flex items-center gap-3">
+            <MonogramCrest title={album.title} variant="seal" size="sm" />
+            <span>
+              {album.title} · Wedding Album · {album.subtitle}
+            </span>
+          </div>
+          <span>Collaborative Wedding Keepsake · Protected Archive</span>
         </div>
       </footer>
 
@@ -1905,12 +2383,16 @@ export default function App() {
         passcodeUnlocked={passcodeUnlocked}
         onUnlockPasscode={handleUnlockPasscode}
         onClose={() => setShowUploadModal(false)}
-        onUploaded={(newId) => setSelectedPhotoId(newId)}
+        onUploaded={(newId) => {
+          setSelectedPhotoId(newId);
+          triggerCelebration('photo', `Moment shared to ${album.title}’s wedding album!`);
+        }}
       />
 
       <LightboxModal
         photo={selectedPhoto}
         photos={selectedPhoto?.mediaType === 'video' ? filteredVideos : filteredPhotos}
+        album={album}
         user={user}
         isAdmin={isAdmin}
         favoritedPhotoIds={favoritedPhotoIds}
@@ -1927,9 +2409,10 @@ export default function App() {
 
       <HostConsoleModal
         open={showHostConsole}
+        initialTab={hostConsoleTab}
         adminUser={user}
         album={album}
-        photos={livePhotos}
+        photos={allPhotos}
         requests={removalRequests}
         onClose={() => setShowHostConsole(false)}
       />
@@ -1968,6 +2451,7 @@ export default function App() {
       />
 
       <OfflineIndicator />
+      <RomanticConfetti burst={celebrationBurst} />
     </div>
   );
 }

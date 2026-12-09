@@ -11,8 +11,14 @@ import {
   X,
 } from 'lucide-react';
 import QRCode from 'qrcode';
-import { CHAPTER_LABEL_MAP, type AlbumRecord, type PhotoRecord } from '../types/album';
+import {
+  CHAPTER_LABEL_MAP,
+  getBestMediaUrl,
+  type AlbumRecord,
+  type PhotoRecord,
+} from '../types/album';
 import { ambientAudio } from '../utils/ambientAudio';
+import { MonogramCrest } from './MonogramCrest';
 import { ResilientImage } from './ResilientImage';
 
 interface ReceptionWallModalProps {
@@ -46,13 +52,15 @@ export function ReceptionWallModal({
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [qrDataUrl, setQrDataUrl] = useState('');
   const [justArrivedId, setJustArrivedId] = useState<string | null>(null);
+  const [outgoingPhoto, setOutgoingPhoto] = useState<PhotoRecord | null>(null);
 
   const containerRef = useRef<HTMLDivElement | null>(null);
   const seenPhotoIdsRef = useRef<Set<string>>(new Set());
+  const prevWallPhotoRef = useRef<PhotoRecord | null>(null);
 
   const handleClose = useCallback(() => {
     setMusicEnabled(false);
-    ambientAudio.stop();
+    ambientAudio.stop('wall');
     if (document.fullscreenElement) {
       document.exitFullscreen?.().catch(() => {});
     }
@@ -62,7 +70,7 @@ export function ReceptionWallModal({
   useEffect(() => {
     if (!open) {
       setMusicEnabled(false);
-      ambientAudio.stop();
+      ambientAudio.stop('wall');
       setJustArrivedId(null);
       return;
     }
@@ -117,11 +125,11 @@ export function ReceptionWallModal({
 
   useEffect(() => {
     if (open && musicEnabled && !paused) {
-      ambientAudio.start();
+      ambientAudio.start('wall');
     } else {
-      ambientAudio.stop();
+      ambientAudio.stop('wall');
     }
-    return () => ambientAudio.stop();
+    return () => ambientAudio.stop('wall');
   }, [open, musicEnabled, paused]);
 
   useEffect(() => {
@@ -150,6 +158,24 @@ export function ReceptionWallModal({
     return () => window.removeEventListener('keydown', onKey);
   }, [open, wallPhotos.length, handleClose]);
 
+  const activePhoto = wallPhotos[currentIndex] || wallPhotos[0] || null;
+
+  useEffect(() => {
+    if (!open || !activePhoto) {
+      prevWallPhotoRef.current = activePhoto || null;
+      setOutgoingPhoto(null);
+      return;
+    }
+    const prev = prevWallPhotoRef.current;
+    if (prev && prev.id !== activePhoto.id) {
+      setOutgoingPhoto(prev);
+      const timer = window.setTimeout(() => setOutgoingPhoto(null), 900);
+      prevWallPhotoRef.current = activePhoto;
+      return () => window.clearTimeout(timer);
+    }
+    prevWallPhotoRef.current = activePhoto;
+  }, [open, activePhoto?.id]);
+
   if (!open) return null;
 
   const toggleFullscreen = () => {
@@ -159,8 +185,6 @@ export function ReceptionWallModal({
       containerRef.current?.requestFullscreen?.().catch(() => {});
     }
   };
-
-  const activePhoto = wallPhotos[currentIndex] || wallPhotos[0] || null;
 
   return (
     <div
@@ -172,26 +196,29 @@ export function ReceptionWallModal({
     >
       {/* Top Kiosk Header */}
       <div className="relative z-10 bg-gradient-to-b from-black/85 via-black/45 to-transparent px-6 py-5 flex flex-wrap items-center justify-between gap-4">
-        <div className="min-w-0">
-          <div className="flex items-center gap-2 text-xs text-white/80">
-            <Tv className="w-3.5 h-3.5 text-[#74C69D] shrink-0" aria-hidden="true" />
-            <span className="font-medium text-white">{album.title}</span>
-            <span aria-hidden="true">·</span>
-            <span className="truncate">{album.subtitle}</span>
-            {wallPhotos.length > 0 && (
-              <>
-                <span aria-hidden="true">·</span>
-                <span className="tabular-nums">
-                  {currentIndex + 1} / {wallPhotos.length}
-                </span>
-              </>
+        <div className="min-w-0 flex items-center gap-3">
+          <MonogramCrest title={album.title} variant="seal" size="sm" className="hidden sm:inline-flex" />
+          <div className="min-w-0">
+            <div className="flex items-center gap-2 text-xs text-white/80">
+              <Tv className="w-3.5 h-3.5 text-[#74C69D] shrink-0" aria-hidden="true" />
+              <span className="font-medium text-white">{album.title}</span>
+              <span aria-hidden="true">·</span>
+              <span className="truncate">{album.subtitle}</span>
+              {wallPhotos.length > 0 && (
+                <>
+                  <span aria-hidden="true">·</span>
+                  <span className="tabular-nums">
+                    {currentIndex + 1} / {wallPhotos.length}
+                  </span>
+                </>
+              )}
+            </div>
+            {justArrivedId && activePhoto?.id === justArrivedId && (
+              <p className="text-xs font-medium text-[#74C69D] mt-1">
+                Just shared by {activePhoto.uploaderName}
+              </p>
             )}
           </div>
-          {justArrivedId && activePhoto?.id === justArrivedId && (
-            <p className="text-xs font-medium text-[#74C69D] mt-1">
-              Just shared by {activePhoto.uploaderName}
-            </p>
-          )}
         </div>
 
         <div className="flex flex-wrap items-center gap-2 shrink-0">
@@ -277,16 +304,41 @@ export function ReceptionWallModal({
         </div>
       </div>
 
-      {/* Main Centered Stage */}
-      <div className="absolute inset-0 flex items-center justify-center p-4 sm:p-12">
+      {/* Main Centered Stage with Cinematic Crossfade & Ken Burns Motion */}
+      <div className="absolute inset-0 flex items-center justify-center p-4 sm:p-12 overflow-hidden">
         {activePhoto ? (
-          <ResilientImage
-            key={activePhoto.id}
-            src={activePhoto.imageUrl}
-            alt={activePhoto.caption || 'Reception photo wall moment'}
-            fallbackTitle={activePhoto.caption}
-            className="max-h-full max-w-full object-contain rounded-lg"
-          />
+          <div className="relative w-full h-full flex items-center justify-center overflow-hidden">
+            {outgoingPhoto && (
+              <div
+                key={`wall-out-${outgoingPhoto.id}`}
+                aria-hidden="true"
+                className="absolute inset-0 flex items-center justify-center pointer-events-none opacity-0 transition-opacity duration-700"
+              >
+                <img
+                  src={getBestMediaUrl(outgoingPhoto)}
+                  alt=""
+                  className="max-h-full max-w-full object-contain rounded-lg"
+                />
+              </div>
+            )}
+            <div
+              key={`wall-in-${activePhoto.id}`}
+              className="relative w-full h-full flex items-center justify-center animate-cinematic-fade"
+            >
+              <div
+                className={`w-full h-full flex items-center justify-center ${
+                  currentIndex % 2 === 0 ? 'animate-ken-burns-a' : 'animate-ken-burns-b'
+                } ${paused ? 'animate-ken-burns-paused' : ''}`}
+              >
+                <ResilientImage
+                  src={getBestMediaUrl(activePhoto)}
+                  alt={activePhoto.caption || 'Reception photo wall moment'}
+                  fallbackTitle={activePhoto.caption}
+                  className="max-h-full max-w-full object-contain rounded-lg shadow-2xl"
+                />
+              </div>
+            </div>
+          </div>
         ) : (
           <div className="text-center space-y-2">
             <p className="font-serif text-3xl text-white">Waiting for first reception photos</p>

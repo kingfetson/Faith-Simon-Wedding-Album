@@ -37,10 +37,17 @@ service cloud.firestore {
     // --- Validation Blueprints ---
     function isValidAlbum(data) {
       return data.keys().hasAll(['title', 'subtitle', 'seededHighlights', 'updatedAt']) &&
-        data.keys().hasOnly(['title', 'subtitle', 'coverImageUrl', 'passcodeEnabled', 'passcodeSha256', 'seededHighlights', 'updatedAt']) &&
+        data.keys().hasOnly([
+          'title', 'subtitle', 'coverImageUrl', 'heroMediaType', 'heroVideoUrl',
+          'heroFocalPosition', 'passcodeEnabled', 'passcodeSha256',
+          'seededHighlights', 'updatedAt'
+        ]) &&
         data.title is string && data.title.size() >= 1 && data.title.size() <= 120 &&
         data.subtitle is string && data.subtitle.size() >= 1 && data.subtitle.size() <= 200 &&
         (!('coverImageUrl' in data) || (data.coverImageUrl is string && data.coverImageUrl.size() <= 512)) &&
+        (!('heroMediaType' in data) || (data.heroMediaType is string && data.heroMediaType in ['photo', 'video', 'none'])) &&
+        (!('heroVideoUrl' in data) || (data.heroVideoUrl is string && data.heroVideoUrl.size() <= 512)) &&
+        (!('heroFocalPosition' in data) || (data.heroFocalPosition is string && data.heroFocalPosition in ['top', 'center', 'bottom'])) &&
         (!('passcodeEnabled' in data) || data.passcodeEnabled is bool) &&
         (!('passcodeSha256' in data) || (data.passcodeSha256 is string && data.passcodeSha256.size() <= 64 && data.passcodeSha256.matches('^$|^[a-f0-9]{64}$'))) &&
         data.seededHighlights is bool &&
@@ -94,9 +101,10 @@ service cloud.firestore {
         data.keys().hasOnly([
           'albumId', 'imageUrl', 'caption', 'chapter', 'uploaderUid',
           'uploaderName', 'uploaderAvatar', 'width', 'height', 'isFeatured',
-          'mediaType', 'durationSeconds', 'thumbnailUrl', 'taggedNames', 'status',
-          'commentCount', 'favoritesCount', 'lastCommentId', 'activeRemovalRequestId',
-          'createdAt', 'updatedAt'
+          'focalPosition', 'mediaType', 'durationSeconds', 'thumbnailUrl',
+          'upscaledUrl', 'upscaledWidth', 'upscaledHeight', 'qualityTier',
+          'taggedNames', 'status', 'commentCount', 'favoritesCount',
+          'lastCommentId', 'activeRemovalRequestId', 'createdAt', 'updatedAt'
         ]) &&
         data.albumId is string && data.albumId == 'elena-marcus-2026' &&
         data.imageUrl is string && data.imageUrl.size() >= 1 && data.imageUrl.size() <= 512 &&
@@ -108,9 +116,14 @@ service cloud.firestore {
         data.width is int && data.width > 0 && data.width <= 20000 &&
         data.height is int && data.height > 0 && data.height <= 20000 &&
         (!('isFeatured' in data) || data.isFeatured is bool) &&
+        (!('focalPosition' in data) || (data.focalPosition is string && data.focalPosition in ['top', 'center', 'bottom'])) &&
         (!('mediaType' in data) || (data.mediaType is string && data.mediaType in ['photo', 'video'])) &&
         (!('durationSeconds' in data) || (data.durationSeconds is number && data.durationSeconds >= 0 && data.durationSeconds <= 3600)) &&
         (!('thumbnailUrl' in data) || (data.thumbnailUrl is string && data.thumbnailUrl.size() <= 512)) &&
+        (!('upscaledUrl' in data) || (data.upscaledUrl is string && data.upscaledUrl.size() <= 512)) &&
+        (!('upscaledWidth' in data) || (data.upscaledWidth is int && data.upscaledWidth > 0 && data.upscaledWidth <= 20000)) &&
+        (!('upscaledHeight' in data) || (data.upscaledHeight is int && data.upscaledHeight > 0 && data.upscaledHeight <= 20000)) &&
+        (!('qualityTier' in data) || (data.qualityTier is string && data.qualityTier in ['standard', 'hd_upscaled', 'uhd_4k'])) &&
         (!('taggedNames' in data) || (
           data.taggedNames is list &&
           data.taggedNames.size() <= 10 &&
@@ -280,8 +293,8 @@ service cloud.firestore {
         (!('thumbnailUrl' in existing()) || ('thumbnailUrl' in incoming() && incoming().thumbnailUrl == existing().thumbnailUrl)) &&
         incoming().createdAt == existing().createdAt &&
         incoming().updatedAt == request.time && (
-          // Action A (Admin Tier): Moderate photo metadata, featured status, or removal status
-          (isAdmin() && incoming().diff(existing()).affectedKeys().hasOnly(['caption', 'chapter', 'isFeatured', 'status', 'activeRemovalRequestId', 'updatedAt'])) ||
+          // Action A (Admin Tier): Moderate photo metadata, featured status, framing, or removal status
+          (isAdmin() && incoming().diff(existing()).affectedKeys().hasOnly(['caption', 'chapter', 'isFeatured', 'focalPosition', 'status', 'activeRemovalRequestId', 'updatedAt'])) ||
           // Action B (Guest Tier): Atomic comment counter increment paired with new comment
           (
             incoming().diff(existing()).affectedKeys().hasOnly(['commentCount', 'lastCommentId', 'updatedAt']) &&
@@ -320,6 +333,16 @@ service cloud.firestore {
           // Action E (Guest Tier): Update tagged guests on a wedding moment
           (
             incoming().diff(existing()).affectedKeys().hasOnly(['taggedNames', 'updatedAt'])
+          ) ||
+          // Action F (Uploader or Admin Tier): Adjust home grid focal framing (top / center / bottom)
+          (
+            (isAdmin() || existing().uploaderUid == request.auth.uid) &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['focalPosition', 'updatedAt'])
+          ) ||
+          // Action G (Uploader or Admin Tier): Attach upscaled highest-quality photo or video asset
+          (
+            (isAdmin() || existing().uploaderUid == request.auth.uid) &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['upscaledUrl', 'upscaledWidth', 'upscaledHeight', 'qualityTier', 'updatedAt'])
           )
         );
 

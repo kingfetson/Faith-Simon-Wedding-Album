@@ -23,6 +23,24 @@
           "maxLength": 512,
           "description": "Hero cover photograph URL."
         },
+        "heroMediaType": {
+          "type": "string",
+          "enum": ["photo", "video", "none"],
+          "maxLength": 16,
+          "description": "Whether the hero displays a photograph, a video, or text-only with no media."
+        },
+        "heroVideoUrl": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 512,
+          "description": "Hero cover video URL when heroMediaType is video."
+        },
+        "heroFocalPosition": {
+          "type": "string",
+          "enum": ["top", "center", "bottom"],
+          "maxLength": 16,
+          "description": "Vertical focal crop alignment for the hero photograph or video."
+        },
         "passcodeEnabled": {
           "type": "boolean",
           "description": "Whether guests must enter the reception passcode before uploading."
@@ -209,6 +227,12 @@
           "type": "boolean",
           "description": "Whether the hosts pinned this photo to Couple's Picks."
         },
+        "focalPosition": {
+          "type": "string",
+          "enum": ["top", "center", "bottom"],
+          "maxLength": 16,
+          "description": "Vertical focal crop alignment for gallery grid cards."
+        },
         "mediaType": {
           "type": "string",
           "enum": ["photo", "video"],
@@ -224,6 +248,26 @@
           "minLength": 0,
           "maxLength": 512,
           "description": "Optional custom cover frame image URL for uploaded video clips."
+        },
+        "upscaledUrl": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 512,
+          "description": "Optional upscaled highest-quality photograph or video URL."
+        },
+        "upscaledWidth": {
+          "type": "integer",
+          "description": "Pixel width of the upscaled media."
+        },
+        "upscaledHeight": {
+          "type": "integer",
+          "description": "Pixel height of the upscaled media."
+        },
+        "qualityTier": {
+          "type": "string",
+          "enum": ["standard", "hd_upscaled", "uhd_4k"],
+          "maxLength": 24,
+          "description": "Quality tier of the stored wedding moment."
         },
         "taggedNames": {
           "type": "array",

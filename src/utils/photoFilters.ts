@@ -1,8 +1,9 @@
 export type PhotoFilterId =
   | 'original'
-  | 'classic_bw'
-  | 'silver_film'
-  | 'warm_vintage'
+  | 'grayscale'
+  | 'sepia'
+  | 'vintage_warm'
+  | 'vibrant'
   | 'golden_hour'
   | 'soft_matte';
 
@@ -10,6 +11,7 @@ export interface PhotoFilterPreset {
   id: PhotoFilterId;
   label: string;
   cssFilter: string;
+  previewClass: string;
   vignetteAlpha: number;
   matteLift: number;
 }
@@ -19,34 +21,47 @@ export const PHOTO_FILTER_PRESETS: PhotoFilterPreset[] = [
     id: 'original',
     label: 'Original',
     cssFilter: 'none',
+    previewClass: '',
     vignetteAlpha: 0,
     matteLift: 0,
   },
   {
-    id: 'classic_bw',
-    label: 'Classic B&W',
-    cssFilter: 'grayscale(100%) contrast(114%) brightness(102%)',
+    id: 'grayscale',
+    label: 'Grayscale',
+    cssFilter: 'grayscale(100%) contrast(116%) brightness(102%)',
+    previewClass: 'grayscale contrast-125 brightness-105',
     vignetteAlpha: 0.14,
     matteLift: 0,
   },
   {
-    id: 'silver_film',
-    label: 'Silver Film',
-    cssFilter: 'grayscale(100%) contrast(130%) brightness(98%)',
-    vignetteAlpha: 0.28,
-    matteLift: 8,
+    id: 'sepia',
+    label: 'Sepia',
+    cssFilter: 'sepia(86%) contrast(106%) brightness(101%)',
+    previewClass: 'sepia contrast-105',
+    vignetteAlpha: 0.18,
+    matteLift: 6,
   },
   {
-    id: 'warm_vintage',
-    label: 'Warm Vintage',
-    cssFilter: 'sepia(32%) saturate(115%) contrast(95%) brightness(103%)',
-    vignetteAlpha: 0.18,
-    matteLift: 10,
+    id: 'vintage_warm',
+    label: 'Vintage Warm',
+    cssFilter: 'sepia(36%) saturate(122%) contrast(95%) brightness(104%)',
+    previewClass: 'sepia-[0.38] saturate-125 contrast-95 brightness-105',
+    vignetteAlpha: 0.2,
+    matteLift: 12,
+  },
+  {
+    id: 'vibrant',
+    label: 'Vibrant',
+    cssFilter: 'saturate(152%) contrast(110%) brightness(103%)',
+    previewClass: 'saturate-150 contrast-110 brightness-105',
+    vignetteAlpha: 0.04,
+    matteLift: 0,
   },
   {
     id: 'golden_hour',
     label: 'Golden Hour',
-    cssFilter: 'sepia(16%) saturate(130%) contrast(106%) brightness(104%)',
+    cssFilter: 'sepia(18%) saturate(132%) contrast(106%) brightness(104%)',
+    previewClass: 'sepia-[0.18] saturate-130 contrast-105 brightness-105',
     vignetteAlpha: 0.1,
     matteLift: 0,
   },
@@ -54,6 +69,7 @@ export const PHOTO_FILTER_PRESETS: PhotoFilterPreset[] = [
     id: 'soft_matte',
     label: 'Soft Matte',
     cssFilter: 'contrast(88%) brightness(106%) saturate(90%)',
+    previewClass: 'contrast-90 brightness-105 saturate-90',
     vignetteAlpha: 0.08,
     matteLift: 16,
   },
@@ -61,11 +77,12 @@ export const PHOTO_FILTER_PRESETS: PhotoFilterPreset[] = [
 
 export const PHOTO_FILTER_MAP: Record<PhotoFilterId, PhotoFilterPreset> = {
   original: PHOTO_FILTER_PRESETS[0],
-  classic_bw: PHOTO_FILTER_PRESETS[1],
-  silver_film: PHOTO_FILTER_PRESETS[2],
-  warm_vintage: PHOTO_FILTER_PRESETS[3],
-  golden_hour: PHOTO_FILTER_PRESETS[4],
-  soft_matte: PHOTO_FILTER_PRESETS[5],
+  grayscale: PHOTO_FILTER_PRESETS[1],
+  sepia: PHOTO_FILTER_PRESETS[2],
+  vintage_warm: PHOTO_FILTER_PRESETS[3],
+  vibrant: PHOTO_FILTER_PRESETS[4],
+  golden_hour: PHOTO_FILTER_PRESETS[5],
+  soft_matte: PHOTO_FILTER_PRESETS[6],
 };
 
 function applyManualPixelFallback(
@@ -78,17 +95,28 @@ function applyManualPixelFallback(
     let g = d[i + 1];
     let b = d[i + 2];
 
-    if (filterId === 'classic_bw' || filterId === 'silver_film') {
+    if (filterId === 'grayscale') {
       const lum = 0.299 * r + 0.587 * g + 0.114 * b;
-      const contrast = filterId === 'silver_film' ? 1.28 : 1.14;
-      const adj = Math.min(255, Math.max(0, (lum - 128) * contrast + 128));
+      const adj = Math.min(255, Math.max(0, (lum - 128) * 1.16 + 128));
       r = adj;
       g = adj;
       b = adj;
-    } else if (filterId === 'warm_vintage') {
-      r = Math.min(255, r * 1.08 + 10);
-      g = Math.min(255, g * 1.02 + 4);
-      b = Math.max(0, b * 0.86);
+    } else if (filterId === 'sepia') {
+      const nr = r * 0.393 + g * 0.769 + b * 0.189;
+      const ng = r * 0.349 + g * 0.686 + b * 0.168;
+      const nb = r * 0.272 + g * 0.534 + b * 0.131;
+      r = Math.min(255, nr);
+      g = Math.min(255, ng);
+      b = Math.min(255, nb);
+    } else if (filterId === 'vintage_warm') {
+      r = Math.min(255, r * 1.1 + 12);
+      g = Math.min(255, g * 1.03 + 5);
+      b = Math.max(0, b * 0.84);
+    } else if (filterId === 'vibrant') {
+      const avg = (r + g + b) / 3;
+      r = Math.min(255, Math.max(0, avg + (r - avg) * 1.48));
+      g = Math.min(255, Math.max(0, avg + (g - avg) * 1.48));
+      b = Math.min(255, Math.max(0, avg + (b - avg) * 1.48));
     } else if (filterId === 'golden_hour') {
       r = Math.min(255, r * 1.1 + 6);
       g = Math.min(255, g * 1.05 + 2);
@@ -230,16 +258,18 @@ export function computeCropRect(
   return { sx, sy, sw, sh, maxOffsetX, maxOffsetY, targetRatio };
 }
 
-export function drawFilteredSourceToCanvas(
+function renderFilteredPass(
   source: ImageBitmap | HTMLCanvasElement,
   canvas: HTMLCanvasElement,
   ctx: CanvasRenderingContext2D,
+  preset: PhotoFilterPreset,
   filterId: PhotoFilterId,
-  crop: PhotoCropState = DEFAULT_PHOTO_CROP
+  sx: number,
+  sy: number,
+  sw: number,
+  sh: number
 ): void {
-  const preset = PHOTO_FILTER_MAP[filterId] || PHOTO_FILTER_MAP.original;
   const supportsCanvasFilter = typeof ctx.filter === 'string';
-  const { sx, sy, sw, sh } = computeCropRect(source.width, source.height, crop);
 
   ctx.save();
   if (supportsCanvasFilter && preset.cssFilter !== 'none') {
@@ -249,10 +279,9 @@ export function drawFilteredSourceToCanvas(
   ctx.restore();
 
   if (!supportsCanvasFilter && filterId !== 'original') {
-    const fallbackCtx: CanvasRenderingContext2D = ctx;
-    const imgData = fallbackCtx.getImageData(0, 0, canvas.width, canvas.height);
+    const imgData = ctx.getImageData(0, 0, canvas.width, canvas.height);
     applyManualPixelFallback(imgData, filterId);
-    fallbackCtx.putImageData(imgData, 0, 0);
+    ctx.putImageData(imgData, 0, 0);
   }
 
   // Subtle shadow-lift / matte tone overlay
@@ -289,13 +318,57 @@ export function drawFilteredSourceToCanvas(
   }
 }
 
+export function drawFilteredSourceToCanvas(
+  source: ImageBitmap | HTMLCanvasElement,
+  canvas: HTMLCanvasElement,
+  ctx: CanvasRenderingContext2D,
+  filterId: PhotoFilterId,
+  crop: PhotoCropState = DEFAULT_PHOTO_CROP,
+  intensity = 1
+): void {
+  const preset = PHOTO_FILTER_MAP[filterId] || PHOTO_FILTER_MAP.original;
+  const clampedIntensity = Math.min(
+    1,
+    Math.max(0, Number.isFinite(intensity) ? intensity : 1)
+  );
+  const { sx, sy, sw, sh } = computeCropRect(source.width, source.height, crop);
+
+  if (filterId === 'original' || clampedIntensity <= 0.01) {
+    ctx.drawImage(source, sx, sy, sw, sh, 0, 0, canvas.width, canvas.height);
+    return;
+  }
+
+  if (clampedIntensity >= 0.99) {
+    renderFilteredPass(source, canvas, ctx, preset, filterId, sx, sy, sw, sh);
+    return;
+  }
+
+  // Draw unfiltered base, then blend the filtered pass at requested intensity
+  ctx.drawImage(source, sx, sy, sw, sh, 0, 0, canvas.width, canvas.height);
+  const tempCanvas = document.createElement('canvas');
+  tempCanvas.width = canvas.width;
+  tempCanvas.height = canvas.height;
+  const tempCtx = tempCanvas.getContext('2d');
+  if (!tempCtx) {
+    renderFilteredPass(source, canvas, ctx, preset, filterId, sx, sy, sw, sh);
+    return;
+  }
+
+  renderFilteredPass(source, tempCanvas, tempCtx, preset, filterId, sx, sy, sw, sh);
+  ctx.save();
+  ctx.globalAlpha = clampedIntensity;
+  ctx.drawImage(tempCanvas, 0, 0);
+  ctx.restore();
+}
+
 export function drawFilteredBitmapToCanvas(
   bitmap: ImageBitmap,
   canvas: HTMLCanvasElement,
   ctx: CanvasRenderingContext2D,
   filterId: PhotoFilterId,
-  crop: PhotoCropState = DEFAULT_PHOTO_CROP
+  crop: PhotoCropState = DEFAULT_PHOTO_CROP,
+  intensity = 1
 ): void {
   const source = getOrientedSource(bitmap, crop.rotation || 0);
-  drawFilteredSourceToCanvas(source, canvas, ctx, filterId, crop);
+  drawFilteredSourceToCanvas(source, canvas, ctx, filterId, crop, intensity);
 }

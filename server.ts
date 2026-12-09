@@ -1,12 +1,17 @@
+import { execFile, spawn } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
+import { promisify } from 'node:util';
 import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
 import express from 'express';
 import { getApp, getApps, initializeApp } from 'firebase-admin/app';
 import { getAuth } from 'firebase-admin/auth';
+import sharp from 'sharp';
 import { createServer as createViteServer } from 'vite';
+
+const execFileAsync = promisify(execFile);
 
 const firebaseConfigPath = path.resolve(process.cwd(), 'firebase-applet-config.json');
 const firebaseConfig = JSON.parse(fs.readFileSync(firebaseConfigPath, 'utf8')) as {
@@ -19,11 +24,14 @@ const adminApp = getApps().length
 const adminAuth = getAuth(adminApp);
 
 const UPLOADS_DIR = path.resolve(process.cwd(), 'uploads');
+const ASSETS_IMAGES_DIR = path.resolve(process.cwd(), 'src', 'assets', 'images');
 fs.mkdirSync(UPLOADS_DIR, { recursive: true });
 
 const SAFE_FILENAME_RE = /^[a-zA-Z0-9_-]+\.(jpg|jpeg|png|webp|mp4|webm|mov)$/;
+const SAFE_ASSET_RE = /^[a-zA-Z0-9_-]+\.(jpg|jpeg|png|webp)$/;
 const DATA_URL_RE = /^data:image\/(jpeg|png|webp);base64,([A-Za-z0-9+/=]+)$/;
-const MAX_UPLOAD_BYTES = 5 * 1024 * 1024;
+const MAX_UPLOAD_BYTES = 25 * 1024 * 1024;
+const MAX_CAPTION_BYTES = 5 * 1024 * 1024;
 const MAX_VIDEO_BYTES = 2 * 1024 * 1024 * 1024; // 2 GB safety ceiling
 const MAX_VIDEO_CHUNK_BYTES = 8 * 1024 * 1024;
 const VIDEO_CONTENT_TYPE_MAP: Record<string, string> = {
@@ -44,6 +52,58 @@ interface ChunkUploadSession {
 }
 
 const chunkUploadSessions = new Map<string, ChunkUploadSession>();
+
+interface UpscaleJob {
+  id: string;
+  uid: string;
+  mediaType: 'photo' | 'video';
+  status: 'processing' | 'done' | 'error';
+  progress: number;
+  url?: string;
+  width?: number;
+  height?: number;
+  originalWidth?: number;
+  originalHeight?: number;
+  qualityTier?: 'hd_upscaled' | 'uhd_4k';
+  error?: string;
+  createdAt: number;
+}
+
+const upscaleJobs = new Map<string, UpscaleJob>();
+
+function pruneStaleUpscaleJobs() {
+  const cutoff = Date.now() - 2 * 60 * 60 * 1000;
+  for (const [id, job] of upscaleJobs.entries()) {
+    if (job.createdAt < cutoff && job.status !== 'processing') {
+      upscaleJobs.delete(id);
+    }
+  }
+}
+
+function resolveSafeSourcePath(sourceUrl: string): string | null {
+  const cleanUrl = sourceUrl.split('?')[0].trim();
+  if (cleanUrl.startsWith('/api/uploads/')) {
+    const filename = cleanUrl.slice('/api/uploads/'.length);
+    if (!SAFE_FILENAME_RE.test(filename)) return null;
+    const resolved = path.resolve(UPLOADS_DIR, filename);
+    if (!resolved.startsWith(UPLOADS_DIR + path.sep)) return null;
+    return fs.existsSync(resolved) ? resolved : null;
+  }
+  if (cleanUrl.startsWith('/src/assets/images/')) {
+    const filename = cleanUrl.slice('/src/assets/images/'.length);
+    if (!SAFE_ASSET_RE.test(filename)) return null;
+    const resolved = path.resolve(ASSETS_IMAGES_DIR, filename);
+    if (!resolved.startsWith(ASSETS_IMAGES_DIR + path.sep)) return null;
+    return fs.existsSync(resolved) ? resolved : null;
+  }
+  return null;
+}
+
+function parseFfmpegTimeSeconds(line: string): number | null {
+  const match = /time=(\d{2}):(\d{2}):(\d{2}(?:\.\d+)?)/.exec(line);
+  if (!match) return null;
+  return Number(match[1]) * 3600 + Number(match[2]) * 60 + Number(match[3]);
+}
 
 function pruneStaleUploadSessions() {
   const cutoff = Date.now() - 2 * 60 * 60 * 1000;
@@ -98,7 +158,7 @@ async function verifyBearerUser(req: express.Request) {
 
 async function startServer() {
   const app = express();
-  app.use(express.json({ limit: '7mb' }));
+  app.use(express.json({ limit: '35mb' }));
 
   app.post('/api/uploads', async (req, res) => {
     const user = await verifyBearerUser(req);
@@ -122,7 +182,7 @@ async function startServer() {
     const ext = match[1] === 'jpeg' ? 'jpg' : match[1];
     const buffer = Buffer.from(match[2], 'base64');
     if (buffer.length === 0 || buffer.length > MAX_UPLOAD_BYTES) {
-      res.status(413).json({ error: 'Compressed image exceeds 5 MB limit.' });
+      res.status(413).json({ error: 'Image exceeds 25 MB upload limit.' });
       return;
     }
 
@@ -362,6 +422,251 @@ async function startServer() {
     res.json({ deleted: true });
   });
 
+  app.post('/api/upscale', async (req, res) => {
+    const user = await verifyBearerUser(req);
+    if (!user) {
+      res.status(401).json({ error: 'Authentication with a verified Google account is required.' });
+      return;
+    }
+
+    pruneStaleUpscaleJobs();
+
+    const body = req.body as {
+      sourceUrl?: unknown;
+      mediaType?: unknown;
+      targetPreset?: unknown;
+    };
+
+    const sourceUrl = typeof body?.sourceUrl === 'string' ? body.sourceUrl.trim() : '';
+    const mediaType = body?.mediaType === 'video' ? 'video' : 'photo';
+    const targetPreset = body?.targetPreset === 'hd' ? 'hd' : 'uhd';
+
+    const sourcePath = resolveSafeSourcePath(sourceUrl);
+    if (!sourcePath) {
+      res.status(404).json({ error: 'Source media file was not found on the server.' });
+      return;
+    }
+
+    if (mediaType === 'photo') {
+      try {
+        const orientedBuffer = await sharp(sourcePath).rotate().toBuffer();
+        const meta = await sharp(orientedBuffer).metadata();
+        const origW = meta.width || 1600;
+        const origH = meta.height || 1200;
+        const origMax = Math.max(origW, origH);
+
+        const desiredMax = targetPreset === 'uhd' ? 3840 : 2560;
+        const targetLong = Math.min(4096, Math.max(origMax, Math.min(desiredMax, Math.max(2560, Math.round(origMax * 2)))));
+        const scale = targetLong / Math.max(1, origMax);
+        const targetW = Math.max(1, Math.round(origW * scale));
+        const targetH = Math.max(1, Math.round(origH * scale));
+
+        const outFilename = `uhd_${Date.now()}_${crypto.randomBytes(8).toString('hex')}.jpg`;
+        const outPath = path.join(UPLOADS_DIR, outFilename);
+
+        const info = await sharp(orientedBuffer)
+          .resize({
+            width: targetW,
+            height: targetH,
+            fit: 'inside',
+            kernel: sharp.kernel.lanczos3,
+            withoutEnlargement: false,
+          })
+          .sharpen({
+            sigma: 1.05,
+            m1: 0.75,
+            m2: 1.65,
+            x1: 2,
+            y2: 10,
+            y3: 20,
+          })
+          .jpeg({
+            quality: 96,
+            chromaSubsampling: '4:4:4',
+            mozjpeg: true,
+          })
+          .toFile(outPath);
+
+        const finalW = info.width || targetW;
+        const finalH = info.height || targetH;
+        const qualityTier: 'hd_upscaled' | 'uhd_4k' =
+          Math.max(finalW, finalH) >= 3200 ? 'uhd_4k' : 'hd_upscaled';
+
+        const jobId = `ups_${Date.now()}_${crypto.randomBytes(6).toString('hex')}`;
+        const job: UpscaleJob = {
+          id: jobId,
+          uid: user.uid,
+          mediaType: 'photo',
+          status: 'done',
+          progress: 100,
+          url: `/api/uploads/${outFilename}`,
+          width: finalW,
+          height: finalH,
+          originalWidth: origW,
+          originalHeight: origH,
+          qualityTier,
+          createdAt: Date.now(),
+        };
+        upscaleJobs.set(jobId, job);
+
+        res.status(201).json(job);
+      } catch (err) {
+        res.status(500).json({
+          error: err instanceof Error ? err.message : 'Unable to upscale photograph.',
+        });
+      }
+      return;
+    }
+
+    // Video upscaling via ffmpeg + ffprobe
+    try {
+      const { stdout } = await execFileAsync('ffprobe', [
+        '-v',
+        'quiet',
+        '-print_format',
+        'json',
+        '-show_format',
+        '-show_streams',
+        sourcePath,
+      ]);
+
+      const parsed = JSON.parse(stdout) as {
+        format?: { duration?: string };
+        streams?: Array<{
+          codec_type?: string;
+          width?: number;
+          height?: number;
+          duration?: string;
+        }>;
+      };
+
+      const videoStream = parsed.streams?.find((s) => s.codec_type === 'video');
+      if (!videoStream || !videoStream.width || !videoStream.height) {
+        res.status(400).json({ error: 'Unable to read video dimensions for upscaling.' });
+        return;
+      }
+
+      const hasAudio = Boolean(parsed.streams?.some((s) => s.codec_type === 'audio'));
+      const origW = Number(videoStream.width);
+      const origH = Number(videoStream.height);
+      const origMax = Math.max(origW, origH);
+      const durationSec = Number(parsed.format?.duration || videoStream.duration || 0);
+
+      // Use up to 4K (3840px) for clips <= 20s and 2.5K QHD (2560px) for longer reels so encoding stays responsive
+      const maxEdgeCap =
+        targetPreset === 'uhd' ? (durationSec > 20 ? 2560 : 3840) : 1920;
+      const desiredLong = Math.min(maxEdgeCap, Math.max(origMax, Math.min(maxEdgeCap, Math.max(1920, origMax * 2))));
+      const scaleFactor = desiredLong / Math.max(1, origMax);
+
+      // Ensure strictly even dimensions for H.264 yuv420p
+      const targetW = Math.max(2, Math.round((origW * scaleFactor) / 2) * 2);
+      const targetH = Math.max(2, Math.round((origH * scaleFactor) / 2) * 2);
+      const qualityTier: 'hd_upscaled' | 'uhd_4k' =
+        Math.max(targetW, targetH) >= 3200 ? 'uhd_4k' : 'hd_upscaled';
+
+      const outFilename = `uhd_${Date.now()}_${crypto.randomBytes(8).toString('hex')}.mp4`;
+      const outPath = path.join(UPLOADS_DIR, outFilename);
+      const jobId = `ups_${Date.now()}_${crypto.randomBytes(6).toString('hex')}`;
+
+      const job: UpscaleJob = {
+        id: jobId,
+        uid: user.uid,
+        mediaType: 'video',
+        status: 'processing',
+        progress: 4,
+        width: targetW,
+        height: targetH,
+        originalWidth: origW,
+        originalHeight: origH,
+        qualityTier,
+        createdAt: Date.now(),
+      };
+      upscaleJobs.set(jobId, job);
+
+      const vfChain = [
+        `scale=${targetW}:${targetH}:flags=lanczos+accurate_rnd+full_chroma_int`,
+        'hqdn3d=1.2:1.0:2.5:2.0',
+        'unsharp=5:5:0.65:5:5:0.0',
+      ].join(',');
+
+      const ffmpegArgs = [
+        '-y',
+        '-i',
+        sourcePath,
+        '-vf',
+        vfChain,
+        '-c:v',
+        'libx264',
+        '-preset',
+        'fast',
+        '-crf',
+        '17',
+        '-pix_fmt',
+        'yuv420p',
+        '-movflags',
+        '+faststart',
+        ...(hasAudio ? ['-c:a', 'aac', '-b:a', '256k'] : ['-an']),
+        outPath,
+      ];
+
+      const proc = spawn('ffmpeg', ffmpegArgs, { stdio: ['ignore', 'ignore', 'pipe'] });
+      let stderrTail = '';
+
+      proc.stderr.on('data', (chunk: Buffer) => {
+        const text = chunk.toString('utf8');
+        stderrTail = (stderrTail + text).slice(-2000);
+        if (durationSec > 0) {
+          const secs = parseFfmpegTimeSeconds(text);
+          if (secs !== null) {
+            const pct = Math.min(97, Math.max(5, Math.round((secs / durationSec) * 100)));
+            job.progress = pct;
+          }
+        }
+      });
+
+      proc.on('error', (err) => {
+        job.status = 'error';
+        job.error = err.message || 'Video upscaler process failed.';
+        fs.promises.unlink(outPath).catch(() => {});
+      });
+
+      proc.on('close', (code) => {
+        if (code === 0 && fs.existsSync(outPath)) {
+          job.status = 'done';
+          job.progress = 100;
+          job.url = `/api/uploads/${outFilename}`;
+        } else {
+          job.status = 'error';
+          job.error = 'Video upscaling failed during encoding.';
+          fs.promises.unlink(outPath).catch(() => {});
+        }
+      });
+
+      res.status(202).json(job);
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Unable to start video upscaling.',
+      });
+    }
+  });
+
+  app.get('/api/upscale/status/:jobId', async (req, res) => {
+    const user = await verifyBearerUser(req);
+    if (!user) {
+      res.status(401).json({ error: 'Authentication required.' });
+      return;
+    }
+
+    const jobId = String(req.params.jobId || '').trim();
+    const job = upscaleJobs.get(jobId);
+    if (!job || job.uid !== user.uid) {
+      res.status(404).json({ error: 'Upscale job not found.' });
+      return;
+    }
+
+    res.json(job);
+  });
+
   app.post('/api/caption', async (req, res) => {
     const user = await verifyBearerUser(req);
     if (!user) {
@@ -396,7 +701,7 @@ async function startServer() {
     }
 
     const imageBuffer = Buffer.from(match[2], 'base64');
-    if (imageBuffer.length === 0 || imageBuffer.length > MAX_UPLOAD_BYTES) {
+    if (imageBuffer.length === 0 || imageBuffer.length > MAX_CAPTION_BYTES) {
       res.status(413).json({ error: 'Photograph exceeds 5 MB analysis limit.' });
       return;
     }
