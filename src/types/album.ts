@@ -146,7 +146,7 @@ export const CURATED_HIGHLIGHTS: Omit<PhotoRecord, 'uploaderUid' | 'createdAtMs'
     imageUrl: '/src/assets/images/moment_ceremony_aisle_1796663453405.jpg',
     caption: 'Exchanging vows beneath the olive trees and white garden roses as afternoon light settled over the valley.',
     chapter: 'ceremony',
-    uploaderName: 'Elena & Marcus (Hosts)',
+    uploaderName: 'Faith & Simon (Hosts)',
     uploaderAvatar: '',
     width: 1600,
     height: 1200,

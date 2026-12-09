@@ -482,6 +482,19 @@ export async function uploadPhotoToAlbum(params: {
   }
 }
 
+function inferVideoContentType(file: File): string {
+  const raw = (file.type || '').split(';')[0].trim().toLowerCase();
+  if (raw === 'video/mp4' || raw === 'video/webm' || raw === 'video/quicktime') {
+    return raw;
+  }
+  const name = file.name.toLowerCase();
+  if (name.endsWith('.webm')) return 'video/webm';
+  if (name.endsWith('.mov')) return 'video/quicktime';
+  return 'video/mp4';
+}
+
+const VIDEO_CHUNK_SIZE = 4 * 1024 * 1024;
+
 export async function uploadVideoToAlbum(params: {
   user: User;
   file: File;
@@ -489,29 +502,100 @@ export async function uploadVideoToAlbum(params: {
   chapter: WeddingChapter;
   thumbnailDataUrl?: string;
   taggedNames?: string[];
+  onProgress?: (percent: number) => void;
 }): Promise<string> {
-  const { user, file, caption, chapter, thumbnailDataUrl, taggedNames } = params;
-  if (file.size > 50 * 1024 * 1024) {
-    throw new Error('Video file must be 50 MB or smaller.');
-  }
+  const { user, file, caption, chapter, thumbnailDataUrl, taggedNames, onProgress } = params;
   const { width, height, durationSeconds } = await extractVideoMetadata(file);
-  const idToken = await user.getIdToken();
+  const contentType = inferVideoContentType(file);
+  let url = '';
 
-  const uploadResponse = await fetch('/api/uploads/video', {
-    method: 'POST',
-    headers: {
-      'Content-Type': file.type || 'video/mp4',
-      Authorization: `Bearer ${idToken}`,
-    },
-    body: file,
-  });
+  if (file.size <= VIDEO_CHUNK_SIZE) {
+    const idToken = await user.getIdToken();
+    const uploadResponse = await fetch('/api/uploads/video', {
+      method: 'POST',
+      headers: {
+        'Content-Type': contentType,
+        Authorization: `Bearer ${idToken}`,
+      },
+      body: file,
+    });
 
-  if (!uploadResponse.ok) {
-    const errBody = (await uploadResponse.json().catch(() => ({}))) as { error?: string };
-    throw new Error(errBody.error || 'Failed to upload video.');
+    if (!uploadResponse.ok) {
+      const errBody = (await uploadResponse.json().catch(() => ({}))) as { error?: string };
+      throw new Error(errBody.error || 'Failed to upload video.');
+    }
+
+    const body = (await uploadResponse.json()) as { url: string };
+    url = body.url;
+    onProgress?.(100);
+  } else {
+    const initToken = await user.getIdToken();
+    const initRes = await fetch('/api/uploads/video/init', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${initToken}`,
+      },
+      body: JSON.stringify({
+        contentType,
+        totalBytes: file.size,
+      }),
+    });
+
+    if (!initRes.ok) {
+      const errBody = (await initRes.json().catch(() => ({}))) as { error?: string };
+      throw new Error(errBody.error || 'Could not start video upload.');
+    }
+
+    const { uploadId } = (await initRes.json()) as { uploadId: string };
+    const totalChunks = Math.ceil(file.size / VIDEO_CHUNK_SIZE);
+
+    for (let chunkIndex = 0; chunkIndex < totalChunks; chunkIndex += 1) {
+      const start = chunkIndex * VIDEO_CHUNK_SIZE;
+      const end = Math.min(file.size, start + VIDEO_CHUNK_SIZE);
+      const slice = file.slice(start, end);
+      const token = await user.getIdToken();
+
+      const chunkRes = await fetch('/api/uploads/video/chunk', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/octet-stream',
+          'X-Upload-Id': uploadId,
+          'X-Chunk-Index': String(chunkIndex),
+          Authorization: `Bearer ${token}`,
+        },
+        body: slice,
+      });
+
+      if (!chunkRes.ok) {
+        const errBody = (await chunkRes.json().catch(() => ({}))) as { error?: string };
+        throw new Error(errBody.error || 'Video chunk upload failed.');
+      }
+
+      onProgress?.(Math.min(99, Math.round((end / file.size) * 100)));
+    }
+
+    const completeToken = await user.getIdToken();
+    const completeRes = await fetch('/api/uploads/video/complete', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${completeToken}`,
+      },
+      body: JSON.stringify({ uploadId }),
+    });
+
+    if (!completeRes.ok) {
+      const errBody = (await completeRes.json().catch(() => ({}))) as { error?: string };
+      throw new Error(errBody.error || 'Could not finalize video upload.');
+    }
+
+    const body = (await completeRes.json()) as { url: string };
+    url = body.url;
+    onProgress?.(100);
   }
 
-  const { url } = (await uploadResponse.json()) as { url: string };
+  const idToken = await user.getIdToken();
 
   let thumbnailUrl = '';
   if (thumbnailDataUrl && thumbnailDataUrl.startsWith('data:image/')) {
@@ -730,7 +814,7 @@ export async function updateAlbumSettings(params: {
     seededHighlights,
   } = params;
 
-  const cleanTitle = clampString(title, FIELD_LIMITS.TITLE_MAX) || 'Elena & Marcus';
+  const cleanTitle = clampString(title, FIELD_LIMITS.TITLE_MAX) || 'Faith & Simon';
   const cleanSubtitle =
     clampString(subtitle, FIELD_LIMITS.SUBTITLE_MAX) || 'Villa Cortona · September 19, 2026';
 
@@ -1004,7 +1088,7 @@ export async function publishOfficialHighlights(adminUser: User): Promise<void> 
     const existingData = existingAlbum.exists() ? existingAlbum.data() : undefined;
     const batch = writeBatch(db);
     batch.set(albumRef, {
-      title: String(existingData?.title || 'Elena & Marcus'),
+      title: String(existingData?.title || 'Faith & Simon'),
       subtitle: String(existingData?.subtitle || 'Villa Cortona · September 19, 2026'),
       coverImageUrl: String(existingData?.coverImageUrl || HERO_COVER_IMAGE),
       passcodeEnabled: Boolean(existingData?.passcodeEnabled || false),

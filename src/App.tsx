@@ -64,6 +64,7 @@ import {
   publishOfficialHighlights,
   submitGuestbookWish,
   togglePhotoFavorite,
+  updateAlbumSettings,
 } from './services/albumService';
 import {
   ALBUM_ID,
@@ -85,13 +86,30 @@ const PASSCODE_STORAGE_KEY = 'wedding-passcode-hash';
 
 const DEFAULT_ALBUM: AlbumRecord = {
   id: ALBUM_ID,
-  title: 'Elena & Marcus',
+  title: 'Faith & Simon',
   subtitle: 'Villa Cortona · September 19, 2026',
   coverImageUrl: HERO_COVER_IMAGE,
   passcodeEnabled: false,
   passcodeSha256: '',
   seededHighlights: false,
 };
+
+const PHOTO_FRAME_PALETTE = [
+  'bg-gradient-to-br from-[#10B981] via-[#34D399] to-[#059669]',
+  'bg-gradient-to-br from-[#F43F5E] via-[#FB7185] to-[#E11D48]',
+  'bg-gradient-to-br from-[#F59E0B] via-[#FBBF24] to-[#D97706]',
+  'bg-gradient-to-br from-[#3B82F6] via-[#60A5FA] to-[#2563EB]',
+  'bg-gradient-to-br from-[#A855F7] via-[#C084FC] to-[#7E22CE]',
+  'bg-gradient-to-br from-[#F97316] via-[#FB923C] to-[#EA580C]',
+] as const;
+
+function getPhotoFrameClass(photoId: string, index: number): string {
+  let hash = index;
+  for (let i = 0; i < photoId.length; i += 1) {
+    hash = (hash + photoId.charCodeAt(i)) % PHOTO_FRAME_PALETTE.length;
+  }
+  return PHOTO_FRAME_PALETTE[Math.abs(hash) % PHOTO_FRAME_PALETTE.length];
+}
 
 function formatDuration(seconds?: number): string {
   if (typeof seconds !== 'number' || !Number.isFinite(seconds) || seconds <= 0) {
@@ -131,6 +149,7 @@ export default function App() {
   const [isAdmin, setIsAdmin] = useState(false);
   const [signingIn, setSigningIn] = useState(false);
   const signingInRef = useRef(false);
+  const migratedLegacyTitleRef = useRef(false);
   const [authError, setAuthError] = useState('');
 
   const [album, setAlbum] = useState<AlbumRecord>(DEFAULT_ALBUM);
@@ -231,22 +250,50 @@ export default function App() {
           return;
         }
         const d = snap.data();
+        const rawTitle = String(d.title || DEFAULT_ALBUM.title);
+        const nextTitle =
+          rawTitle === 'Elena & Marcus' ? DEFAULT_ALBUM.title : rawTitle;
+        const nextSubtitle = String(d.subtitle || DEFAULT_ALBUM.subtitle);
+        const nextCover = String(d.coverImageUrl || HERO_COVER_IMAGE);
+        const nextPasscodeEnabled = Boolean(d.passcodeEnabled);
+        const nextPasscodeSha = String(d.passcodeSha256 || '');
+        const nextSeeded = Boolean(d.seededHighlights);
+
         setAlbum({
           id: snap.id,
-          title: String(d.title || DEFAULT_ALBUM.title),
-          subtitle: String(d.subtitle || DEFAULT_ALBUM.subtitle),
-          coverImageUrl: String(d.coverImageUrl || HERO_COVER_IMAGE),
-          passcodeEnabled: Boolean(d.passcodeEnabled),
-          passcodeSha256: String(d.passcodeSha256 || ''),
-          seededHighlights: Boolean(d.seededHighlights),
+          title: nextTitle,
+          subtitle: nextSubtitle,
+          coverImageUrl: nextCover,
+          passcodeEnabled: nextPasscodeEnabled,
+          passcodeSha256: nextPasscodeSha,
+          seededHighlights: nextSeeded,
         });
+
+        if (
+          isAdmin &&
+          rawTitle === 'Elena & Marcus' &&
+          !migratedLegacyTitleRef.current
+        ) {
+          migratedLegacyTitleRef.current = true;
+          void updateAlbumSettings({
+            title: DEFAULT_ALBUM.title,
+            subtitle: nextSubtitle,
+            coverImageUrl: nextCover,
+            passcodeEnabled: nextPasscodeEnabled,
+            passcodePlaintext: '',
+            existingPasscodeSha256: nextPasscodeSha,
+            seededHighlights: nextSeeded,
+          }).catch(() => {
+            migratedLegacyTitleRef.current = false;
+          });
+        }
       },
       (error) => {
         handleFirestoreError(error, OperationType.GET, path);
       }
     );
     return unsubscribe;
-  }, [authReady, user]);
+  }, [authReady, user, isAdmin]);
 
   // Real-time photo gallery subscription
   useEffect(() => {
@@ -270,7 +317,10 @@ export default function App() {
             caption: String(d.caption || ''),
             chapter: (d.chapter || 'ceremony') as WeddingChapter,
             uploaderUid: String(d.uploaderUid || ''),
-            uploaderName: String(d.uploaderName || 'Wedding Guest'),
+            uploaderName:
+              String(d.uploaderName || 'Wedding Guest') === 'Elena & Marcus (Hosts)'
+                ? 'Faith & Simon (Hosts)'
+                : String(d.uploaderName || 'Wedding Guest'),
             uploaderAvatar: String(d.uploaderAvatar || ''),
             width: Number(d.width || 1200),
             height: Number(d.height || 900),
@@ -1077,32 +1127,39 @@ export default function App() {
             </div>
 
             <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">
-              {featuredPhotos.slice(0, 3).map((photo) => (
-                <button
-                  key={`featured-${photo.id}`}
-                  type="button"
-                  onClick={() => {
-                    setLaunchSlideshow(false);
-                    setSelectedPhotoId(photo.id);
-                  }}
-                  className="group relative h-[280px] rounded-2xl overflow-hidden bg-[#F2EFE9] dark:bg-[#1C1C20] border border-[#E7E5E0] dark:border-[#27272A] text-left focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#1B4332]"
-                >
-                  <ResilientImage
-                    src={photo.imageUrl}
-                    alt={photo.caption || 'Featured wedding highlight'}
-                    fallbackTitle={photo.caption}
-                    className="w-full h-full object-cover transition-transform duration-300 group-hover:scale-[1.03]"
-                  />
-                  <div className="absolute inset-0 bg-gradient-to-t from-black/80 via-black/20 to-transparent flex flex-col justify-end p-5">
-                    <span className="text-xs font-medium text-white/80">
-                      {CHAPTER_LABEL_MAP[photo.chapter]} · {photo.uploaderName}
-                    </span>
-                    <p className="font-serif text-xl text-white leading-snug mt-1 line-clamp-2">
-                      {photo.caption || 'Featured Wedding Moment'}
-                    </p>
-                  </div>
-                </button>
-              ))}
+              {featuredPhotos.slice(0, 3).map((photo, idx) => {
+                const frameClass = getPhotoFrameClass(photo.id, idx);
+                return (
+                  <button
+                    key={`featured-${photo.id}`}
+                    type="button"
+                    onClick={() => {
+                      setLaunchSlideshow(false);
+                      setSelectedPhotoId(photo.id);
+                    }}
+                    className={`group relative h-[284px] p-[3px] rounded-[18px] ${frameClass} shadow-sm text-left transition-transform duration-200 ease-out hover:-translate-y-2 hover:scale-[1.02] hover:shadow-xl focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#1B4332]`}
+                  >
+                    <div className="relative w-full h-full p-[2px] rounded-[15px] bg-white dark:bg-[#141416]">
+                      <div className="relative w-full h-full rounded-[13px] overflow-hidden bg-[#F2EFE9] dark:bg-[#1C1C20]">
+                        <ResilientImage
+                          src={photo.imageUrl}
+                          alt={photo.caption || 'Featured wedding highlight'}
+                          fallbackTitle={photo.caption}
+                          className="w-full h-full object-cover transition-transform duration-300 group-hover:scale-[1.04]"
+                        />
+                        <div className="absolute inset-0 bg-gradient-to-t from-black/80 via-black/20 to-transparent flex flex-col justify-end p-5">
+                          <span className="text-xs font-medium text-white/80">
+                            {CHAPTER_LABEL_MAP[photo.chapter]} · {photo.uploaderName}
+                          </span>
+                          <p className="font-serif text-xl text-white leading-snug mt-1 line-clamp-2">
+                            {photo.caption || 'Featured Wedding Moment'}
+                          </p>
+                        </div>
+                      </div>
+                    </div>
+                  </button>
+                );
+              })}
             </div>
           </section>
         )}
@@ -1196,60 +1253,67 @@ export default function App() {
             )
           ) : (
             <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-4 gap-6">
-              {filteredPhotos.map((photo) => {
+              {filteredPhotos.map((photo, idx) => {
                 const isFavorited = favoritedPhotoIds.has(photo.id);
                 const isToggling = togglingFavoriteIds.has(photo.id);
+                const frameClass = getPhotoFrameClass(photo.id, idx);
                 return (
                   <article key={photo.id} className="group flex flex-col">
-                    <div className="relative aspect-[4/3] w-full rounded-2xl overflow-hidden bg-[#F2EFE9] dark:bg-[#1C1C20] border border-[#E7E5E0] dark:border-[#27272A]">
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setLaunchSlideshow(false);
-                          setSelectedPhotoId(photo.id);
-                        }}
-                        className="w-full h-full block text-left focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#1B4332]"
-                      >
-                        <ResilientImage
-                          src={photo.imageUrl}
-                          alt={photo.caption || 'Wedding album moment'}
-                          fallbackTitle={photo.caption}
-                          className="w-full h-full block object-cover transition-transform duration-200 group-hover:scale-[1.03]"
-                        />
-                        <div className="absolute inset-0 bg-gradient-to-t from-black/65 via-black/10 to-transparent opacity-0 group-hover:opacity-100 transition-opacity duration-200 flex items-end justify-between p-3.5">
-                          <span className="text-xs font-medium text-white">
-                            Open &amp; Comment
-                          </span>
-                          <span className="text-xs text-white/90 inline-flex items-center gap-2.5 tabular-nums">
-                            <span className="inline-flex items-center gap-1">
-                              <Heart className="w-3.5 h-3.5" aria-hidden="true" />
-                              {photo.favoritesCount}
-                            </span>
-                            <span className="inline-flex items-center gap-1">
-                              <MessageSquare className="w-3.5 h-3.5" aria-hidden="true" />
-                              {photo.commentCount}
-                            </span>
-                          </span>
-                        </div>
-                      </button>
+                    <div
+                      className={`relative p-[3px] rounded-[18px] ${frameClass} shadow-sm transition-transform duration-200 ease-out group-hover:-translate-y-2 group-hover:scale-[1.03] group-hover:shadow-xl`}
+                    >
+                      <div className="relative aspect-[4/3] w-full p-[2px] rounded-[15px] bg-white dark:bg-[#141416]">
+                        <div className="relative w-full h-full rounded-[13px] overflow-hidden bg-[#F2EFE9] dark:bg-[#1C1C20]">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setLaunchSlideshow(false);
+                              setSelectedPhotoId(photo.id);
+                            }}
+                            className="w-full h-full block text-left focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#1B4332]"
+                          >
+                            <ResilientImage
+                              src={photo.imageUrl}
+                              alt={photo.caption || 'Wedding album moment'}
+                              fallbackTitle={photo.caption}
+                              className="w-full h-full block object-cover transition-transform duration-200 group-hover:scale-[1.04]"
+                            />
+                            <div className="absolute inset-0 bg-gradient-to-t from-black/70 via-black/15 to-transparent opacity-0 group-hover:opacity-100 transition-opacity duration-200 flex items-end justify-between p-3.5">
+                              <span className="text-xs font-medium text-white">
+                                View &amp; Rotate
+                              </span>
+                              <span className="text-xs text-white/90 inline-flex items-center gap-2.5 tabular-nums">
+                                <span className="inline-flex items-center gap-1">
+                                  <Heart className="w-3.5 h-3.5" aria-hidden="true" />
+                                  {photo.favoritesCount}
+                                </span>
+                                <span className="inline-flex items-center gap-1">
+                                  <MessageSquare className="w-3.5 h-3.5" aria-hidden="true" />
+                                  {photo.commentCount}
+                                </span>
+                              </span>
+                            </div>
+                          </button>
 
-                      <button
-                        type="button"
-                        onClick={() => void handleToggleFavorite(photo)}
-                        disabled={isToggling}
-                        aria-pressed={isFavorited}
-                        aria-label={isFavorited ? 'Remove favorite bookmark' : 'Bookmark as favorite'}
-                        className={`absolute top-2.5 right-2.5 z-10 w-9 h-9 rounded-full flex items-center justify-center transition-colors shadow-xs focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-white ${
-                          isFavorited
-                            ? 'bg-white text-[#E11D48]'
-                            : 'bg-black/55 text-white hover:bg-black/75'
-                        }`}
-                      >
-                        <Heart
-                          className={`w-4 h-4 ${isFavorited ? 'fill-current' : ''}`}
-                          aria-hidden="true"
-                        />
-                      </button>
+                          <button
+                            type="button"
+                            onClick={() => void handleToggleFavorite(photo)}
+                            disabled={isToggling}
+                            aria-pressed={isFavorited}
+                            aria-label={isFavorited ? 'Remove favorite bookmark' : 'Bookmark as favorite'}
+                            className={`absolute top-2.5 right-2.5 z-10 w-9 h-9 rounded-full flex items-center justify-center transition-colors shadow-xs focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-white ${
+                              isFavorited
+                                ? 'bg-white text-[#E11D48]'
+                                : 'bg-black/55 text-white hover:bg-black/75'
+                            }`}
+                          >
+                            <Heart
+                              className={`w-4 h-4 ${isFavorited ? 'fill-current' : ''}`}
+                              aria-hidden="true"
+                            />
+                          </button>
+                        </div>
+                      </div>
                     </div>
 
                     <div className="pt-3 space-y-1">
@@ -1419,7 +1483,7 @@ export default function App() {
                   No wedding videos yet
                 </p>
                 <p className="text-xs text-[#52525B] dark:text-[#A1A1AA] leading-relaxed mb-5">
-                  Share toasts, vows, and first-dance clips (MP4, WebM, or MOV up to 50 MB).
+                  Share toasts, vows, and first-dance clips (MP4, WebM, or MOV — large HD videos supported).
                 </p>
                 <button
                   type="button"
@@ -1825,7 +1889,7 @@ export default function App() {
         }`}
       >
         <div className="max-w-[1280px] mx-auto px-6 flex flex-col sm:flex-row items-center justify-between gap-4 text-xs text-[#52525B] dark:text-[#A1A1AA]">
-          <span>{album.title} · {album.subtitle}</span>
+          <span>{album.title} · Wedding Album · {album.subtitle}</span>
           <span>Collaborative Wedding Album · Protected Archive</span>
         </div>
       </footer>

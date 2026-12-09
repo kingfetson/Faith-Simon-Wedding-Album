@@ -20,6 +20,8 @@ import {
   Pause,
   Play,
   Repeat,
+  RotateCcw,
+  RotateCw,
   Send,
   Star,
   Trash2,
@@ -114,6 +116,7 @@ export function LightboxModal({
   const [secondsRemaining, setSecondsRemaining] = useState<number>(5);
   const [musicEnabled, setMusicEnabled] = useState(false);
   const [videoLooping, setVideoLooping] = useState(true);
+  const [rotationDeg, setRotationDeg] = useState<0 | 90 | 180 | 270>(0);
   const containerRef = useRef<HTMLDivElement | null>(null);
   const enteredBrowserFullscreenRef = useRef(false);
   const onSelectPhotoRef = useRef(onSelectPhoto);
@@ -199,6 +202,7 @@ export function LightboxModal({
     setAdminNote('');
     setTagInput('');
     setActionError('');
+    setRotationDeg(0);
   }, [photoId]);
 
   useEffect(() => {
@@ -225,20 +229,20 @@ export function LightboxModal({
         return;
       }
 
+      if ((e.key === 'r' || e.key === 'R') && photo.mediaType !== 'video' && !isTyping) {
+        e.preventDefault();
+        setRotationDeg((prev) =>
+          e.shiftKey ? (((prev + 270) % 360) as 0 | 90 | 180 | 270) : (((prev + 90) % 360) as 0 | 90 | 180 | 270)
+        );
+        return;
+      }
+
       const idx = photos.findIndex((p) => p.id === photo.id);
-      if (idx === -1 || photos.length === 0) return;
+      if (idx === -1 || photos.length <= 1) return;
       if (e.key === 'ArrowRight') {
-        if (idx < photos.length - 1) {
-          onSelectPhoto(photos[idx + 1]);
-        } else if (slideshowActive) {
-          onSelectPhoto(photos[0]);
-        }
+        onSelectPhoto(photos[(idx + 1) % photos.length]);
       } else if (e.key === 'ArrowLeft') {
-        if (idx > 0) {
-          onSelectPhoto(photos[idx - 1]);
-        } else if (slideshowActive) {
-          onSelectPhoto(photos[photos.length - 1]);
-        }
+        onSelectPhoto(photos[(idx - 1 + photos.length) % photos.length]);
       }
     };
     window.addEventListener('keydown', handleKey);
@@ -312,29 +316,24 @@ export function LightboxModal({
   if (!photo) return null;
 
   const currentIndex = photos.findIndex((p) => p.id === photo.id);
-  const hasPrev = slideshowActive ? photos.length > 1 : currentIndex > 0;
-  const hasNext = slideshowActive
-    ? photos.length > 1
-    : currentIndex >= 0 && currentIndex < photos.length - 1;
+  const hasPrev = photos.length > 1;
+  const hasNext = photos.length > 1;
   const isUploader = Boolean(user && user.uid === photo.uploaderUid);
   const isFavorited = favoritedPhotoIds.has(photo.id);
 
+  const rotateLeft = () =>
+    setRotationDeg((prev) => ((prev + 270) % 360) as 0 | 90 | 180 | 270);
+  const rotateRight = () =>
+    setRotationDeg((prev) => ((prev + 90) % 360) as 0 | 90 | 180 | 270);
+
   const goPrev = () => {
-    if (photos.length === 0 || currentIndex === -1) return;
-    if (currentIndex > 0) {
-      onSelectPhoto(photos[currentIndex - 1]);
-    } else if (slideshowActive) {
-      onSelectPhoto(photos[photos.length - 1]);
-    }
+    if (photos.length <= 1 || currentIndex === -1) return;
+    onSelectPhoto(photos[(currentIndex - 1 + photos.length) % photos.length]);
   };
 
   const goNext = () => {
-    if (photos.length === 0 || currentIndex === -1) return;
-    if (currentIndex < photos.length - 1) {
-      onSelectPhoto(photos[currentIndex + 1]);
-    } else if (slideshowActive) {
-      onSelectPhoto(photos[0]);
-    }
+    if (photos.length <= 1 || currentIndex === -1) return;
+    onSelectPhoto(photos[(currentIndex + 1) % photos.length]);
   };
 
   const handleDownload = async () => {
@@ -514,8 +513,8 @@ export function LightboxModal({
       >
         {/* Left / Full-screen Media Viewer */}
         <div
-          className={`relative flex-1 bg-[#050505] flex items-center justify-center ${
-            slideshowActive ? 'h-full w-full' : 'min-h-[38vh] lg:min-h-0'
+          className={`relative flex-1 bg-[#050505] flex items-center justify-center overflow-hidden ${
+            slideshowActive ? 'h-full w-full p-4' : 'min-h-[38vh] lg:min-h-0 p-3'
           }`}
         >
           {photo.mediaType === 'video' ? (
@@ -535,7 +534,19 @@ export function LightboxModal({
               src={photo.imageUrl}
               alt={photo.caption || 'Wedding moment'}
               fallbackTitle={photo.caption}
-              className="max-h-full max-w-full object-contain select-none transition-opacity duration-300"
+              className={`object-contain select-none transition-transform duration-300 ease-out ${
+                rotationDeg === 90
+                  ? slideshowActive
+                    ? 'rotate-90 max-w-[78vh] max-h-[78vw]'
+                    : 'rotate-90 max-w-[60vh] max-h-[68vw] lg:max-w-[64vh] lg:max-h-[44vw]'
+                  : rotationDeg === 180
+                    ? 'rotate-180 max-h-full max-w-full'
+                    : rotationDeg === 270
+                      ? slideshowActive
+                        ? 'rotate-[270deg] max-w-[78vh] max-h-[78vw]'
+                        : 'rotate-[270deg] max-w-[60vh] max-h-[68vw] lg:max-w-[64vh] lg:max-h-[44vw]'
+                      : 'rotate-0 max-h-full max-w-full'
+              }`}
             />
           )}
 
@@ -700,14 +711,41 @@ export function LightboxModal({
                     {videoLooping ? 'Loop On' : 'Loop Off'}
                   </button>
                 ) : (
-                  <button
-                    type="button"
-                    onClick={enterSlideshow}
-                    className="h-10 px-3.5 rounded-lg bg-black/70 text-white text-xs font-medium inline-flex items-center gap-1.5 hover:bg-black transition-colors whitespace-nowrap"
-                  >
-                    <Maximize2 className="w-3.5 h-3.5" aria-hidden="true" />
-                    Slideshow
-                  </button>
+                  <>
+                    <button
+                      type="button"
+                      onClick={enterSlideshow}
+                      className="h-10 px-3.5 rounded-lg bg-black/70 text-white text-xs font-medium inline-flex items-center gap-1.5 hover:bg-black transition-colors whitespace-nowrap"
+                    >
+                      <Maximize2 className="w-3.5 h-3.5" aria-hidden="true" />
+                      Slideshow
+                    </button>
+                    <div
+                      className="inline-flex items-center rounded-lg bg-black/70 overflow-hidden"
+                      role="group"
+                      aria-label="Rotate photograph"
+                    >
+                      <button
+                        type="button"
+                        onClick={rotateLeft}
+                        aria-label="Rotate photograph 90 degrees left"
+                        title="Rotate left"
+                        className="h-10 w-9 text-white flex items-center justify-center hover:bg-black transition-colors"
+                      >
+                        <RotateCcw className="w-3.5 h-3.5" aria-hidden="true" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={rotateRight}
+                        aria-label="Rotate photograph 90 degrees right"
+                        title="Rotate right (R)"
+                        className="h-10 px-2.5 text-white text-xs font-medium inline-flex items-center gap-1 hover:bg-black transition-colors tabular-nums whitespace-nowrap"
+                      >
+                        <RotateCw className="w-3.5 h-3.5" aria-hidden="true" />
+                        {rotationDeg !== 0 && <span>{rotationDeg}°</span>}
+                      </button>
+                    </div>
+                  </>
                 )}
                 <button
                   type="button"
@@ -784,6 +822,14 @@ export function LightboxModal({
             <div className="flex items-start justify-between gap-4 px-6 py-5 border-b border-[#E7E5E0] dark:border-[#27272A]">
               <div className="min-w-0">
                 <div className="flex flex-wrap items-center gap-2 text-xs text-[#52525B] dark:text-[#A1A1AA]">
+                  {currentIndex >= 0 && photos.length > 0 && (
+                    <>
+                      <span className="font-medium text-[#18181B] dark:text-[#F4F4F5] tabular-nums">
+                        {currentIndex + 1} / {photos.length}
+                      </span>
+                      <span aria-hidden="true">·</span>
+                    </>
+                  )}
                   <span>{CHAPTER_LABEL_MAP[photo.chapter]}</span>
                   <span aria-hidden="true">·</span>
                   <span className="truncate">{photo.uploaderName}</span>
@@ -831,14 +877,29 @@ export function LightboxModal({
                       {videoLooping ? 'Loop On' : 'Loop Off'}
                     </button>
                   ) : (
-                    <button
-                      type="button"
-                      onClick={enterSlideshow}
-                      className="h-9 px-3 rounded-lg text-xs font-medium inline-flex items-center gap-1.5 bg-[#FAF9F6] dark:bg-[#1C1C20] border border-[#E7E5E0] dark:border-[#27272A] text-[#18181B] dark:text-[#F4F4F5] hover:border-[#1B4332] dark:hover:border-[#74C69D] transition-colors whitespace-nowrap shrink-0"
-                    >
-                      <Play className="w-3.5 h-3.5 text-[#1B4332] dark:text-[#74C69D]" aria-hidden="true" />
-                      Slideshow
-                    </button>
+                    <>
+                      <button
+                        type="button"
+                        onClick={enterSlideshow}
+                        className="h-9 px-3 rounded-lg text-xs font-medium inline-flex items-center gap-1.5 bg-[#FAF9F6] dark:bg-[#1C1C20] border border-[#E7E5E0] dark:border-[#27272A] text-[#18181B] dark:text-[#F4F4F5] hover:border-[#1B4332] dark:hover:border-[#74C69D] transition-colors whitespace-nowrap shrink-0"
+                      >
+                        <Play className="w-3.5 h-3.5 text-[#1B4332] dark:text-[#74C69D]" aria-hidden="true" />
+                        Slideshow
+                      </button>
+                      <button
+                        type="button"
+                        onClick={rotateRight}
+                        aria-label="Rotate photograph 90 degrees"
+                        className={`h-9 px-3 rounded-lg text-xs font-medium inline-flex items-center gap-1.5 border transition-colors whitespace-nowrap shrink-0 tabular-nums ${
+                          rotationDeg !== 0
+                            ? 'bg-[#EEF5F0] dark:bg-[#1B4332]/30 border-[#B7D7C4] dark:border-[#2D6A4F] text-[#1B4332] dark:text-[#74C69D]'
+                            : 'bg-[#FAF9F6] dark:bg-[#1C1C20] border-[#E7E5E0] dark:border-[#27272A] text-[#18181B] dark:text-[#F4F4F5] hover:border-[#1B4332] dark:hover:border-[#74C69D]'
+                        }`}
+                      >
+                        <RotateCw className="w-3.5 h-3.5" aria-hidden="true" />
+                        {rotationDeg !== 0 ? `Rotate (${rotationDeg}°)` : 'Rotate'}
+                      </button>
+                    </>
                   )}
 
                   <button

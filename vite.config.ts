@@ -15,7 +15,7 @@ export default defineConfig(() => {
         includeAssets: ['favicon.ico', 'apple-touch-icon.png', 'icon.svg'],
         manifest: {
           id: '/',
-          name: 'Elena & Marcus · Wedding Album',
+          name: 'Faith & Simon · Wedding Album',
           short_name: 'WeddingAlbum',
           description:
             'Real-time collaborative wedding photography and video album with guestbook wishes and host consent protection.',

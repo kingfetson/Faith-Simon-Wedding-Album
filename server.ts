@@ -24,12 +24,36 @@ fs.mkdirSync(UPLOADS_DIR, { recursive: true });
 const SAFE_FILENAME_RE = /^[a-zA-Z0-9_-]+\.(jpg|jpeg|png|webp|mp4|webm|mov)$/;
 const DATA_URL_RE = /^data:image\/(jpeg|png|webp);base64,([A-Za-z0-9+/=]+)$/;
 const MAX_UPLOAD_BYTES = 5 * 1024 * 1024;
-const MAX_VIDEO_BYTES = 50 * 1024 * 1024;
+const MAX_VIDEO_BYTES = 2 * 1024 * 1024 * 1024; // 2 GB safety ceiling
+const MAX_VIDEO_CHUNK_BYTES = 8 * 1024 * 1024;
 const VIDEO_CONTENT_TYPE_MAP: Record<string, string> = {
   'video/mp4': 'mp4',
   'video/webm': 'webm',
   'video/quicktime': 'mov',
 };
+
+interface ChunkUploadSession {
+  uid: string;
+  ext: string;
+  tempPath: string;
+  finalFilename: string;
+  totalBytes: number;
+  receivedBytes: number;
+  nextChunkIndex: number;
+  createdAt: number;
+}
+
+const chunkUploadSessions = new Map<string, ChunkUploadSession>();
+
+function pruneStaleUploadSessions() {
+  const cutoff = Date.now() - 2 * 60 * 60 * 1000;
+  for (const [id, session] of chunkUploadSessions.entries()) {
+    if (session.createdAt < cutoff) {
+      chunkUploadSessions.delete(id);
+      fs.promises.unlink(session.tempPath).catch(() => {});
+    }
+  }
+}
 const BOOTSTRAPPED_ADMIN_EMAIL = 'jubileefestus@gmail.com';
 
 const VALID_CHAPTERS = ['ceremony', 'cocktail', 'dinner', 'dancing', 'portraits'] as const;
@@ -109,11 +133,56 @@ async function startServer() {
     res.status(201).json({ url: `/api/uploads/${filename}` });
   });
 
+  app.post('/api/uploads/video/init', async (req, res) => {
+    const user = await verifyBearerUser(req);
+    if (!user) {
+      res.status(401).json({ error: 'Authentication with a verified Google account is required.' });
+      return;
+    }
+
+    pruneStaleUploadSessions();
+
+    const body = req.body as { contentType?: unknown; totalBytes?: unknown };
+    const contentType =
+      typeof body?.contentType === 'string'
+        ? body.contentType.split(';')[0].trim().toLowerCase()
+        : '';
+    const ext = VIDEO_CONTENT_TYPE_MAP[contentType];
+    if (!ext) {
+      res.status(400).json({ error: 'Only MP4, WebM, and MOV videos are supported.' });
+      return;
+    }
+
+    const totalBytes = typeof body?.totalBytes === 'number' ? body.totalBytes : 0;
+    if (!Number.isFinite(totalBytes) || totalBytes <= 0 || totalBytes > MAX_VIDEO_BYTES) {
+      res.status(413).json({ error: 'Invalid video file size.' });
+      return;
+    }
+
+    const uploadId = `vid_${Date.now()}_${crypto.randomBytes(8).toString('hex')}`;
+    const finalFilename = `${Date.now()}_${crypto.randomBytes(8).toString('hex')}.${ext}`;
+    const tempPath = path.join(UPLOADS_DIR, `.part_${uploadId}`);
+    fs.writeFileSync(tempPath, Buffer.alloc(0));
+
+    chunkUploadSessions.set(uploadId, {
+      uid: user.uid,
+      ext,
+      tempPath,
+      finalFilename,
+      totalBytes,
+      receivedBytes: 0,
+      nextChunkIndex: 0,
+      createdAt: Date.now(),
+    });
+
+    res.status(201).json({ uploadId });
+  });
+
   app.post(
-    '/api/uploads/video',
+    '/api/uploads/video/chunk',
     express.raw({
-      type: ['video/mp4', 'video/webm', 'video/quicktime'],
-      limit: MAX_VIDEO_BYTES,
+      type: 'application/octet-stream',
+      limit: MAX_VIDEO_CHUNK_BYTES,
     }),
     async (req, res) => {
       const user = await verifyBearerUser(req);
@@ -122,28 +191,135 @@ async function startServer() {
         return;
       }
 
-      const contentType = String(req.headers['content-type'] || '')
-        .split(';')[0]
-        .trim()
-        .toLowerCase();
-      const ext = VIDEO_CONTENT_TYPE_MAP[contentType];
-      if (!ext) {
-        res.status(400).json({ error: 'Only MP4, WebM, and MOV videos are supported.' });
+      const uploadId = String(req.headers['x-upload-id'] || '').trim();
+      const chunkIndex = Number(req.headers['x-chunk-index']);
+      const session = chunkUploadSessions.get(uploadId);
+      if (!session || session.uid !== user.uid) {
+        res.status(404).json({ error: 'Upload session not found.' });
         return;
       }
 
-      if (!Buffer.isBuffer(req.body) || req.body.length === 0 || req.body.length > MAX_VIDEO_BYTES) {
-        res.status(413).json({ error: 'Video must be under 50 MB.' });
+      if (!Number.isInteger(chunkIndex) || chunkIndex !== session.nextChunkIndex) {
+        res.status(409).json({ error: 'Out-of-order video chunk.' });
         return;
       }
 
-      const filename = `${Date.now()}_${crypto.randomBytes(8).toString('hex')}.${ext}`;
-      const targetPath = path.join(UPLOADS_DIR, filename);
-      fs.writeFileSync(targetPath, req.body);
+      if (!Buffer.isBuffer(req.body) || req.body.length === 0) {
+        res.status(400).json({ error: 'Empty video chunk.' });
+        return;
+      }
 
-      res.status(201).json({ url: `/api/uploads/${filename}` });
+      if (session.receivedBytes + req.body.length > session.totalBytes) {
+        res.status(413).json({ error: 'Uploaded data exceeds declared video size.' });
+        return;
+      }
+
+      await fs.promises.appendFile(session.tempPath, req.body);
+      session.receivedBytes += req.body.length;
+      session.nextChunkIndex += 1;
+
+      res.json({ receivedBytes: session.receivedBytes });
     }
   );
+
+  app.post('/api/uploads/video/complete', async (req, res) => {
+    const user = await verifyBearerUser(req);
+    if (!user) {
+      res.status(401).json({ error: 'Authentication with a verified Google account is required.' });
+      return;
+    }
+
+    const body = req.body as { uploadId?: unknown };
+    const uploadId = typeof body?.uploadId === 'string' ? body.uploadId.trim() : '';
+    const session = chunkUploadSessions.get(uploadId);
+    if (!session || session.uid !== user.uid) {
+      res.status(404).json({ error: 'Upload session not found.' });
+      return;
+    }
+
+    if (session.receivedBytes <= 0 || session.receivedBytes !== session.totalBytes) {
+      res.status(400).json({ error: 'Video upload is incomplete.' });
+      return;
+    }
+
+    const targetPath = path.join(UPLOADS_DIR, session.finalFilename);
+    await fs.promises.rename(session.tempPath, targetPath);
+    chunkUploadSessions.delete(uploadId);
+
+    res.status(201).json({ url: `/api/uploads/${session.finalFilename}` });
+  });
+
+  app.post('/api/uploads/video', async (req, res) => {
+    const user = await verifyBearerUser(req);
+    if (!user) {
+      res.status(401).json({ error: 'Authentication with a verified Google account is required.' });
+      return;
+    }
+
+    const contentType = String(req.headers['content-type'] || '')
+      .split(';')[0]
+      .trim()
+      .toLowerCase();
+    const ext = VIDEO_CONTENT_TYPE_MAP[contentType];
+    if (!ext) {
+      res.status(400).json({ error: 'Only MP4, WebM, and MOV videos are supported.' });
+      return;
+    }
+
+    const filename = `${Date.now()}_${crypto.randomBytes(8).toString('hex')}.${ext}`;
+    const targetPath = path.join(UPLOADS_DIR, filename);
+    const writeStream = fs.createWriteStream(targetPath);
+    let totalBytes = 0;
+    let aborted = false;
+
+    const cleanup = () => {
+      writeStream.destroy();
+      fs.promises.unlink(targetPath).catch(() => {});
+    };
+
+    req.on('data', (chunk: Buffer) => {
+      totalBytes += chunk.length;
+      if (totalBytes > MAX_VIDEO_BYTES && !aborted) {
+        aborted = true;
+        cleanup();
+        if (!res.headersSent) {
+          res.status(413).json({ error: 'Video exceeds maximum supported upload size.' });
+        }
+        req.destroy();
+      }
+    });
+
+    req.on('aborted', () => {
+      aborted = true;
+      cleanup();
+    });
+
+    writeStream.on('error', () => {
+      if (!aborted) {
+        aborted = true;
+        cleanup();
+        if (!res.headersSent) {
+          res.status(500).json({ error: 'Failed to store video upload.' });
+        }
+      }
+    });
+
+    writeStream.on('finish', () => {
+      if (aborted) return;
+      if (totalBytes === 0) {
+        fs.promises.unlink(targetPath).catch(() => {});
+        if (!res.headersSent) {
+          res.status(400).json({ error: 'Empty video payload.' });
+        }
+        return;
+      }
+      if (!res.headersSent) {
+        res.status(201).json({ url: `/api/uploads/${filename}` });
+      }
+    });
+
+    req.pipe(writeStream);
+  });
 
   app.get('/api/uploads/:filename', (req, res) => {
     const { filename } = req.params;
@@ -231,7 +407,7 @@ async function startServer() {
     const albumTitle =
       typeof body.albumTitle === 'string' && body.albumTitle.trim()
         ? body.albumTitle.trim().slice(0, 120)
-        : 'Elena & Marcus';
+        : 'Faith & Simon';
     const albumSubtitle =
       typeof body.albumSubtitle === 'string' && body.albumSubtitle.trim()
         ? body.albumSubtitle.trim().slice(0, 200)

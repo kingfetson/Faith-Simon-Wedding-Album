@@ -82,6 +82,7 @@ interface QueuedVideo {
   coverTimeSeconds: number;
   durationSeconds: number;
   thumbnailDataUrl: string;
+  progressPct?: number;
   caption: string;
   tagsText: string;
   chapter: WeddingChapter;
@@ -93,7 +94,6 @@ type QueuedItem = QueuedPhoto | QueuedVideo;
 
 const MAX_PHOTO_BATCH = 10;
 const MAX_VIDEO_BATCH = 4;
-const MAX_VIDEO_SIZE_BYTES = 50 * 1024 * 1024;
 
 function formatVideoTime(seconds: number): string {
   if (!Number.isFinite(seconds) || seconds < 0) return '0:00';
@@ -395,24 +395,23 @@ export function UploadModal({
       return;
     }
 
-    // Video mode
-    const validVideos = incoming.filter((f) =>
-      ['video/mp4', 'video/webm', 'video/quicktime'].includes(f.type)
+    // Video mode — accept all sizes without skipping (>50 MB uploads via chunks)
+    const validVideos = incoming.filter(
+      (f) =>
+        ['video/mp4', 'video/webm', 'video/quicktime'].includes(f.type) ||
+        /\.(mp4|m4v|webm|mov)$/i.test(f.name)
     );
     if (validVideos.length === 0) {
       setError('Please choose MP4, WebM, or MOV video files.');
       return;
     }
-    const oversized = validVideos.filter((f) => f.size > MAX_VIDEO_SIZE_BYTES);
-    const withinSize = validVideos.filter((f) => f.size <= MAX_VIDEO_SIZE_BYTES);
-    if (oversized.length > 0) {
-      setError('Videos larger than 50 MB were skipped. Keep each clip under 50 MB.');
-    }
-    if (withinSize.length === 0) return;
 
     const existingVideoCount = queue.filter((i) => i.kind === 'video').length;
     const remainingVideoSlots = Math.max(0, MAX_VIDEO_BATCH - existingVideoCount);
-    const slicedVideos = withinSize.slice(0, remainingVideoSlots);
+    const slicedVideos = validVideos.slice(0, remainingVideoSlots);
+    if (validVideos.length > remainingVideoSlots) {
+      setError(`Up to ${MAX_VIDEO_BATCH} video clips can be queued per batch.`);
+    }
 
     const nextVideos: QueuedVideo[] = slicedVideos.map((file, idx) => ({
       id: `vid_${Date.now()}_${idx}_${Math.random().toString(36).slice(2, 7)}`,
@@ -756,6 +755,9 @@ export function UploadModal({
                 chapter: item.chapter,
                 thumbnailDataUrl: item.thumbnailDataUrl || undefined,
                 taggedNames: parsedTags,
+                onProgress: (pct) => {
+                  updateQueueItem(item.id, { progressPct: pct });
+                },
               });
         if (!firstUploadedId) firstUploadedId = uploadedId;
         updateQueueItem(item.id, { status: 'done' });
@@ -940,7 +942,7 @@ export function UploadModal({
               <p className="text-xs text-[#52525B] dark:text-[#A1A1AA] mt-1">
                 {uploadMode === 'photo'
                   ? `JPEG, PNG, or WebP · Up to ${MAX_PHOTO_BATCH} photos with B&W & vintage filters`
-                  : `MP4, WebM, or MOV · Up to ${MAX_VIDEO_BATCH} clips (max 50 MB each)`}
+                  : `MP4, WebM, or MOV · Up to ${MAX_VIDEO_BATCH} clips (large HD videos supported)`}
               </p>
               <input
                 ref={inputRef}
@@ -949,7 +951,7 @@ export function UploadModal({
                 accept={
                   uploadMode === 'photo'
                     ? 'image/jpeg,image/png,image/webp'
-                    : 'video/mp4,video/webm,video/quicktime'
+                    : 'video/mp4,video/webm,video/quicktime,.mp4,.m4v,.webm,.mov'
                 }
                 onChange={(e) => {
                   if (e.target.files) void handleAddFiles(e.target.files);
@@ -1366,8 +1368,10 @@ export function UploadModal({
 
                           <div className="flex items-center gap-2 text-xs">
                             {item.status === 'uploading' && (
-                              <span className="text-[#1B4332] dark:text-[#74C69D] font-medium">
-                                Uploading...
+                              <span className="text-[#1B4332] dark:text-[#74C69D] font-medium tabular-nums">
+                                {item.kind === 'video' && typeof item.progressPct === 'number'
+                                  ? `Uploading ${item.progressPct}%...`
+                                  : 'Uploading...'}
                               </span>
                             )}
                             {item.status === 'done' && (
