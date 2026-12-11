@@ -8,6 +8,7 @@ import {
 import {
   collection,
   doc,
+  getCountFromServer,
   limit,
   onSnapshot,
   orderBy,
@@ -18,6 +19,7 @@ import {
   ArrowUpDown,
   BookOpen,
   Clock,
+  Eye,
   Feather,
   Film,
   Frame,
@@ -33,6 +35,7 @@ import {
   Search,
   Settings,
   ShieldCheck,
+  SlidersHorizontal,
   Sparkles,
   Star,
   Sun,
@@ -77,7 +80,9 @@ import {
   adminDeleteWish,
   checkIsUserAdmin,
   claimPendingCohostInvite,
+  fetchServerPasscodeStatus,
   publishOfficialHighlights,
+  setReceptionPasscodeToken,
   submitGuestbookWish,
   togglePhotoFavorite,
   updateAlbumSettings,
@@ -91,6 +96,7 @@ import {
   getBestMediaDimensions,
   getBestMediaUrl,
   getFocalObjectClass,
+  getGridThumbnailUrl,
   getQualityBadgeLabel,
   HERO_COVER_IMAGE,
   STORYBOOK_CHAPTER_META,
@@ -108,6 +114,11 @@ import {
   type WeddingChapter,
 } from './types/album';
 import { ambientAudio } from './utils/ambientAudio';
+import {
+  PHOTO_FILTER_MAP,
+  PHOTO_FILTER_PRESETS,
+  type PhotoFilterId,
+} from './utils/photoFilters';
 
 const THEME_STORAGE_KEY = 'wedding-album-theme';
 const PASSCODE_STORAGE_KEY = 'wedding-passcode-hash';
@@ -130,6 +141,7 @@ const DEFAULT_ALBUM: AlbumRecord = {
   heroFocalPosition: 'top',
   passcodeEnabled: false,
   passcodeSha256: '',
+  publicReadEnabled: false,
   activeTrackId: '',
   seededHighlights: false,
 };
@@ -195,11 +207,17 @@ export default function App() {
   const [album, setAlbum] = useState<AlbumRecord>(DEFAULT_ALBUM);
   const [audioTracks, setAudioTracks] = useState<AudioTrackRecord[]>([]);
   const [livePhotos, setLivePhotos] = useState<PhotoRecord[]>([]);
+  const [photoLimit, setPhotoLimit] = useState(100);
+  const [totalPhotoCount, setTotalPhotoCount] = useState<number | null>(null);
   const [publishingHighlights, setPublishingHighlights] = useState(false);
   const [removalRequests, setRemovalRequests] = useState<RemovalRequestRecord[]>([]);
   const [wishes, setWishes] = useState<GuestbookWishRecord[]>([]);
+  const [wishLimit, setWishLimit] = useState(100);
+  const [totalWishCount, setTotalWishCount] = useState<number | null>(null);
 
   const [activeChapter, setActiveChapter] = useState<WeddingChapter | 'all'>('all');
+  const [activeEffectFilter, setActiveEffectFilter] = useState<'all' | PhotoFilterId>('all');
+  const [previewEffectOnGallery, setPreviewEffectOnGallery] = useState(false);
   const [sortBy, setSortBy] = useState<MediaSortOption>('newest');
   const [frameStyle, setFrameStyle] = useState<GalleryFrameStyle>(() => {
     try {
@@ -230,9 +248,15 @@ export default function App() {
       return '';
     }
   });
+  const [passcodeToken, setPasscodeToken] = useState('');
+  const [serverPasscodeStatus, setServerPasscodeStatus] = useState<{
+    enabled: boolean;
+    configured: boolean;
+  }>({ enabled: false, configured: false });
 
   const [showUploadModal, setShowUploadModal] = useState(false);
   const [uploadInitialMode, setUploadInitialMode] = useState<'photo' | 'video'>('photo');
+  const [uploadInitialFilter, setUploadInitialFilter] = useState<PhotoFilterId>('original');
   const [showHostConsole, setShowHostConsole] = useState(false);
   const [hostConsoleTab, setHostConsoleTab] = useState<HostConsoleTab>('consent');
   const [showGuestbookModal, setShowGuestbookModal] = useState(false);
@@ -255,16 +279,25 @@ export default function App() {
   const [deletingWishId, setDeletingWishId] = useState<string | null>(null);
   const [celebrationBurst, setCelebrationBurst] = useState<CelebrationBurst | null>(null);
 
-  const triggerCelebration = (kind: CelebrationBurst['kind'], message: string) => {
+  const triggerCelebration = (
+    kind: CelebrationBurst['kind'],
+    message: string,
+    origin?: { x: number; y: number }
+  ) => {
     setCelebrationBurst({
       id: Date.now() + Math.floor(Math.random() * 1000),
       kind,
       message,
+      origin,
     });
   };
 
-  const openUploadModal = (mode: 'photo' | 'video' = 'photo') => {
+  const openUploadModal = (
+    mode: 'photo' | 'video' = 'photo',
+    initialFilter: PhotoFilterId = 'original'
+  ) => {
     setUploadInitialMode(mode);
+    setUploadInitialFilter(initialFilter);
     setShowUploadModal(true);
   };
 
@@ -312,18 +345,26 @@ export default function App() {
   };
 
   useEffect(() => {
+    let cancelled = false;
+    void fetchServerPasscodeStatus().then((status) => {
+      if (!cancelled) setServerPasscodeStatus(status);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [showUploadModal, showHostConsole]);
+
+  useEffect(() => {
     const unsubscribe = onAuthStateChanged(auth, (currentUser) => {
       setUser(currentUser);
       setAuthReady(true);
       if (!currentUser) {
         setIsAdmin(false);
-        setAlbum(DEFAULT_ALBUM);
-        setAudioTracks([]);
-        setLivePhotos([]);
         setRemovalRequests([]);
-        setWishes([]);
         setFavoritedPhotoIds(new Set());
         setShowFavoritesOnly(false);
+        setPasscodeToken('');
+        setReceptionPasscodeToken('');
         return;
       }
       void claimPendingCohostInvite(currentUser)
@@ -339,9 +380,9 @@ export default function App() {
     return unsubscribe;
   }, []);
 
-  // Subscribe to live album metadata (title, subtitle, cover, passcode, highlight sentinel)
+  // Subscribe to live album metadata (allows public read when hosts enable guest browsing)
   useEffect(() => {
-    if (!authReady || !user) return;
+    if (!authReady) return;
     const path = `albums/${ALBUM_ID}`;
     const unsubscribe = onSnapshot(
       doc(db, 'albums', ALBUM_ID),
@@ -365,6 +406,7 @@ export default function App() {
             : 'top';
         const nextPasscodeEnabled = Boolean(d.passcodeEnabled);
         const nextPasscodeSha = String(d.passcodeSha256 || '');
+        const nextPublicReadEnabled = Boolean(d.publicReadEnabled);
         const nextActiveTrackId = String(d.activeTrackId || '');
         const nextSeeded = Boolean(d.seededHighlights);
 
@@ -378,6 +420,7 @@ export default function App() {
           heroFocalPosition: nextHeroFocal,
           passcodeEnabled: nextPasscodeEnabled,
           passcodeSha256: nextPasscodeSha,
+          publicReadEnabled: nextPublicReadEnabled,
           activeTrackId: nextActiveTrackId,
           seededHighlights: nextSeeded,
         });
@@ -398,6 +441,7 @@ export default function App() {
             passcodeEnabled: nextPasscodeEnabled,
             passcodePlaintext: '',
             existingPasscodeSha256: nextPasscodeSha,
+            publicReadEnabled: nextPublicReadEnabled,
             activeTrackId: nextActiveTrackId,
             seededHighlights: nextSeeded,
           }).catch(() => {
@@ -406,15 +450,25 @@ export default function App() {
         }
       },
       (error) => {
+        const code = (error as { code?: string } | null)?.code;
+        if (!user && code === 'permission-denied') {
+          setAlbum(DEFAULT_ALBUM);
+          return;
+        }
         handleFirestoreError(error, OperationType.GET, path);
       }
     );
     return unsubscribe;
   }, [authReady, user, isAdmin]);
 
+  const canReadAlbumData = Boolean(authReady && (user || album.publicReadEnabled));
+
   // Subscribe to host-uploaded MP3 site audio tracks and sync with soundtrack player
   useEffect(() => {
-    if (!authReady || !user) return;
+    if (!canReadAlbumData) {
+      setAudioTracks([]);
+      return;
+    }
     const path = `albums/${ALBUM_ID}/tracks`;
     const tracksQuery = query(
       collection(db, 'albums', ALBUM_ID, 'tracks'),
@@ -440,11 +494,16 @@ export default function App() {
         setAudioTracks(items);
       },
       (error) => {
+        const code = (error as { code?: string } | null)?.code;
+        if (!user && code === 'permission-denied') {
+          setAudioTracks([]);
+          return;
+        }
         handleFirestoreError(error, OperationType.LIST, path);
       }
     );
     return unsubscribe;
-  }, [authReady, user]);
+  }, [canReadAlbumData, user]);
 
   useEffect(() => {
     ambientAudio.setCustomTracks(
@@ -462,14 +521,17 @@ export default function App() {
     ambientAudio.setDefaultTrackId(album.activeTrackId || '');
   }, [album.activeTrackId]);
 
-  // Real-time photo gallery subscription
+  // Real-time photo gallery subscription (expandable via Load More past 100 items)
   useEffect(() => {
-    if (!authReady || !user) return;
+    if (!canReadAlbumData) {
+      setLivePhotos([]);
+      return;
+    }
     const path = 'photos';
     const photosQuery = query(
       collection(db, 'photos'),
       where('albumId', '==', ALBUM_ID),
-      limit(100)
+      limit(photoLimit)
     );
 
     const unsubscribe = onSnapshot(
@@ -497,6 +559,10 @@ export default function App() {
                 ? d.focalPosition
                 : 'top',
             mediaType: d.mediaType === 'video' ? 'video' : 'photo',
+            filterId:
+              typeof d.filterId === 'string' && d.filterId in PHOTO_FILTER_MAP
+                ? (d.filterId as PhotoFilterId)
+                : undefined,
             durationSeconds:
               typeof d.durationSeconds === 'number' ? d.durationSeconds : undefined,
             thumbnailUrl: String(d.thumbnailUrl || ''),
@@ -522,21 +588,29 @@ export default function App() {
         setLivePhotos(items);
       },
       (error) => {
+        const code = (error as { code?: string } | null)?.code;
+        if (!user && code === 'permission-denied') {
+          setLivePhotos([]);
+          return;
+        }
         handleFirestoreError(error, OperationType.LIST, path);
       }
     );
 
     return unsubscribe;
-  }, [authReady, user]);
+  }, [canReadAlbumData, user, photoLimit]);
 
-  // Real-time written guestbook wishes subscription
+  // Real-time written guestbook wishes subscription (expandable via Load More past 100 items)
   useEffect(() => {
-    if (!authReady || !user) return;
+    if (!canReadAlbumData) {
+      setWishes([]);
+      return;
+    }
     const path = 'wishes';
     const wishesQuery = query(
       collection(db, 'wishes'),
       where('albumId', '==', ALBUM_ID),
-      limit(100)
+      limit(wishLimit)
     );
 
     const unsubscribe = onSnapshot(
@@ -559,12 +633,42 @@ export default function App() {
         setWishes(items);
       },
       (error) => {
+        const code = (error as { code?: string } | null)?.code;
+        if (!user && code === 'permission-denied') {
+          setWishes([]);
+          return;
+        }
         handleFirestoreError(error, OperationType.LIST, path);
       }
     );
 
     return unsubscribe;
-  }, [authReady, user]);
+  }, [canReadAlbumData, user, wishLimit]);
+
+  // Fetch exact collection totals for Load More pagination
+  useEffect(() => {
+    if (!canReadAlbumData) {
+      setTotalPhotoCount(null);
+      setTotalWishCount(null);
+      return;
+    }
+    let cancelled = false;
+    void Promise.all([
+      getCountFromServer(query(collection(db, 'photos'), where('albumId', '==', ALBUM_ID))).catch(
+        () => null
+      ),
+      getCountFromServer(query(collection(db, 'wishes'), where('albumId', '==', ALBUM_ID))).catch(
+        () => null
+      ),
+    ]).then(([photoSnap, wishSnap]) => {
+      if (cancelled) return;
+      if (photoSnap) setTotalPhotoCount(photoSnap.data().count);
+      if (wishSnap) setTotalWishCount(wishSnap.data().count);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [canReadAlbumData, livePhotos.length, wishes.length]);
 
   // Real-time removal consent requests subscription (Admin sees all; Guest sees own)
   useEffect(() => {
@@ -653,12 +757,13 @@ export default function App() {
 
   // Merge live Firestore photos with editorial preview cards if highlights haven't been published yet
   const allPhotos: PhotoRecord[] = useMemo(() => {
-    if (!user) return previewPhotos;
+    const canViewLive = Boolean(user || album.publicReadEnabled);
+    if (!canViewLive) return previewPhotos;
     if (album.seededHighlights) return livePhotos;
     const liveIds = new Set(livePhotos.map((p) => p.id));
     const remainingPreviews = previewPhotos.filter((p) => !liveIds.has(p.id));
     return [...livePhotos, ...remainingPreviews];
-  }, [user, album.seededHighlights, livePhotos, previewPhotos]);
+  }, [user, album.publicReadEnabled, album.seededHighlights, livePhotos, previewPhotos]);
 
   const featuredPhotos = useMemo(
     () => allPhotos.filter((p) => p.isFeatured && p.mediaType !== 'video'),
@@ -686,20 +791,56 @@ export default function App() {
     [filteredAllMedia]
   );
 
+  const effectCounts = useMemo(() => {
+    const counts: Record<PhotoFilterId, number> = {
+      original: 0,
+      vintage: 0,
+      sepia: 0,
+      vintage_warm: 0,
+      golden_hour: 0,
+      grayscale: 0,
+      soft_matte: 0,
+      vibrant: 0,
+    };
+    chapterPhotos.forEach((p) => {
+      const fid = p.filterId || 'original';
+      if (fid in counts) {
+        counts[fid] += 1;
+      }
+    });
+    return counts;
+  }, [chapterPhotos]);
+
   const filteredPhotos = useMemo(() => {
+    const effectMatched =
+      activeEffectFilter === 'all' || previewEffectOnGallery
+        ? chapterPhotos
+        : chapterPhotos.filter((p) => (p.filterId || 'original') === activeEffectFilter);
     const matched = !trimmedPhotoSearch
-      ? chapterPhotos
-      : chapterPhotos.filter(
+      ? effectMatched
+      : effectMatched.filter(
           (p) =>
             p.uploaderName.toLowerCase().includes(trimmedPhotoSearch) ||
             p.caption.toLowerCase().includes(trimmedPhotoSearch) ||
             (p.taggedNames || []).some((t) => t.toLowerCase().includes(trimmedPhotoSearch))
         );
     return sortMediaItems(matched, sortBy);
-  }, [chapterPhotos, trimmedPhotoSearch, sortBy]);
+  }, [
+    chapterPhotos,
+    activeEffectFilter,
+    previewEffectOnGallery,
+    trimmedPhotoSearch,
+    sortBy,
+  ]);
+
+  const activeGalleryPreviewPreset =
+    previewEffectOnGallery && activeEffectFilter !== 'all'
+      ? PHOTO_FILTER_MAP[activeEffectFilter]
+      : null;
 
   const showStorybookSections =
     activeChapter === 'all' &&
+    activeEffectFilter === 'all' &&
     sortBy === 'newest' &&
     !trimmedPhotoSearch &&
     !showFavoritesOnly;
@@ -802,6 +943,10 @@ export default function App() {
   const handleSubmitWish = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!user || submittingWish) return;
+    const rect = (e.currentTarget as HTMLElement | null)?.getBoundingClientRect?.();
+    const origin = rect
+      ? { x: rect.left + rect.width / 2, y: rect.top + rect.height * 0.65 }
+      : undefined;
     setSubmittingWish(true);
     setWishError('');
     try {
@@ -812,7 +957,11 @@ export default function App() {
       });
       setWishRelationship('');
       setWishMessage('');
-      triggerCelebration('wish', `Thank you! Your wish was added to ${album.title}’s guestbook.`);
+      triggerCelebration(
+        'wish',
+        `Thank you! Your wish was added to ${album.title}’s guestbook.`,
+        origin
+      );
     } catch (err) {
       setWishError(err instanceof Error ? err.message : 'Could not post guestbook wish.');
     } finally {
@@ -848,7 +997,10 @@ export default function App() {
     }
   };
 
-  const handleToggleFavorite = async (photo: PhotoRecord) => {
+  const handleToggleFavorite = async (
+    photo: PhotoRecord,
+    origin?: { x: number; y: number }
+  ) => {
     if (!user) {
       await handleSignIn();
       return;
@@ -860,13 +1012,23 @@ export default function App() {
     }
     if (togglingFavoriteIds.has(photo.id)) return;
 
+    const wasFavorited = favoritedPhotoIds.has(photo.id);
     setTogglingFavoriteIds((prev) => new Set(prev).add(photo.id));
     try {
       await togglePhotoFavorite({
         user,
         photoId: photo.id,
-        currentlyFavorited: favoritedPhotoIds.has(photo.id),
+        currentlyFavorited: wasFavorited,
       });
+      if (!wasFavorited) {
+        triggerCelebration(
+          'favorite',
+          photo.mediaType === 'video'
+            ? 'Video reel saved to your favorites!'
+            : 'Photograph saved to your favorites!',
+          origin
+        );
+      }
     } catch (err) {
       setAuthError(
         err instanceof Error ? err.message : 'Could not update favorite status.'
@@ -886,7 +1048,11 @@ export default function App() {
     setSelectedPhotoId(filteredPhotos[0].id);
   };
 
-  const handleUnlockPasscode = () => {
+  const handleUnlockPasscode = (token?: string) => {
+    if (token) {
+      setReceptionPasscodeToken(token);
+      setPasscodeToken(token);
+    }
     if (!album.passcodeSha256) return;
     setUnlockedPasscodeHash(album.passcodeSha256);
     try {
@@ -904,9 +1070,14 @@ export default function App() {
   }, [selectedPhoto, removalRequests]);
 
   const printModalActive = showHostConsole || showGuestbookModal || showReceptionWall;
-  const passcodeRequired = Boolean(album.passcodeEnabled && album.passcodeSha256 && !isAdmin);
+  const passcodeRequired = Boolean(
+    (album.passcodeEnabled || serverPasscodeStatus.enabled) && !isAdmin
+  );
   const passcodeUnlocked =
-    !passcodeRequired || unlockedPasscodeHash === album.passcodeSha256;
+    !passcodeRequired ||
+    (serverPasscodeStatus.configured
+      ? Boolean(passcodeToken)
+      : Boolean(album.passcodeSha256 && unlockedPasscodeHash === album.passcodeSha256));
 
   return (
     <div className="min-h-screen bg-[#FAF9F6] dark:bg-[#0B0B0C] text-[#18181B] dark:text-[#F4F4F5] transition-colors">
@@ -1240,6 +1411,7 @@ export default function App() {
                           src={album.coverImageUrl || HERO_COVER_IMAGE}
                           alt={`${album.title} wedding hero portrait`}
                           fallbackTitle={album.title}
+                          eager
                           className={`w-full h-full object-cover ${heroFocalClass}`}
                         />
                       )}
@@ -1477,14 +1649,19 @@ export default function App() {
               </div>
             ) : (
               <p className="text-xs text-[#52525B] dark:text-[#A1A1AA]">
-                Viewing editorial preview · Sign in with Google to upload and comment live
+                {album.publicReadEnabled
+                  ? 'Browsing live wedding album · Sign in with Google to upload or comment'
+                  : 'Viewing editorial preview · Sign in with Google to upload and comment live'}
               </p>
             )}
           </div>
         </section>
 
         {/* Couple's Picks Featured Spotlight */}
-        {featuredPhotos.length > 0 && activeChapter === 'all' && !showFavoritesOnly && (
+        {featuredPhotos.length > 0 &&
+          activeChapter === 'all' &&
+          activeEffectFilter === 'all' &&
+          !showFavoritesOnly && (
           <section className="max-w-[1280px] mx-auto px-6 pb-12">
             <div className="flex items-center justify-between mb-5">
               <div className="flex items-center gap-2">
@@ -1532,9 +1709,10 @@ export default function App() {
                         } overflow-hidden bg-[#F2EFE9] dark:bg-[#1C1C20]`}
                       >
                         <ResilientImage
-                          src={getBestMediaUrl(photo)}
+                          src={getGridThumbnailUrl(photo)}
                           alt={photo.caption || 'Featured wedding highlight'}
                           fallbackTitle={photo.caption}
+                          eager={idx < 3}
                           className={`w-full h-full object-cover ${getFocalObjectClass(photo.focalPosition)} transition-transform duration-300 group-hover:scale-[1.04]`}
                         />
                         <div className="absolute inset-0 bg-gradient-to-t from-black/80 via-black/20 to-transparent flex flex-col justify-end p-5">
@@ -1628,6 +1806,94 @@ export default function App() {
             </div>
           </div>
 
+          {/* Quick-Filter Bar for Photo Effects */}
+          <div className="mb-6 bg-white/90 dark:bg-[#141416] border border-[#E7E5E0] dark:border-[#27272A] rounded-xl px-3.5 py-2.5 flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+            <div className="flex flex-wrap items-center gap-1.5" role="tablist" aria-label="Filter gallery by photo effect">
+              <span className="inline-flex items-center gap-1.5 text-[11px] uppercase tracking-[0.14em] font-medium text-[#9E7B3B] dark:text-[#D4B475] mr-1.5 whitespace-nowrap">
+                <SlidersHorizontal className="w-3.5 h-3.5" aria-hidden="true" />
+                Effects
+              </span>
+
+              <button
+                type="button"
+                role="tab"
+                aria-selected={activeEffectFilter === 'all'}
+                onClick={() => {
+                  setActiveEffectFilter('all');
+                  setPreviewEffectOnGallery(false);
+                }}
+                className={`h-8 px-3 text-xs font-medium rounded-lg transition-colors whitespace-nowrap shrink-0 tabular-nums ${
+                  activeEffectFilter === 'all'
+                    ? 'bg-[#1B4332] dark:bg-[#2D6A4F] text-white shadow-xs'
+                    : 'bg-[#FAF9F6] dark:bg-[#1C1C20] border border-[#E7E5E0] dark:border-[#27272A] text-[#18181B] dark:text-[#E4E4E7] hover:border-[#C9A96E] dark:hover:border-[#D4B475]'
+                }`}
+              >
+                All ({chapterPhotos.length})
+              </button>
+
+              {PHOTO_FILTER_PRESETS.filter((preset) => preset.id !== 'original').map((preset) => {
+                const count = effectCounts[preset.id] || 0;
+                const isSelected = activeEffectFilter === preset.id;
+                return (
+                  <button
+                    key={preset.id}
+                    type="button"
+                    role="tab"
+                    aria-selected={isSelected}
+                    onClick={() => setActiveEffectFilter(preset.id)}
+                    className={`h-8 px-3 text-xs font-medium rounded-lg transition-colors whitespace-nowrap shrink-0 tabular-nums ${
+                      isSelected
+                        ? 'bg-[#1B4332] dark:bg-[#2D6A4F] text-white shadow-xs'
+                        : 'bg-[#FAF9F6] dark:bg-[#1C1C20] border border-[#E7E5E0] dark:border-[#27272A] text-[#18181B] dark:text-[#E4E4E7] hover:border-[#C9A96E] dark:hover:border-[#D4B475]'
+                    }`}
+                  >
+                    {preset.label}
+                    {count > 0 ? ` (${count})` : ''}
+                  </button>
+                );
+              })}
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2 shrink-0">
+              <button
+                type="button"
+                aria-pressed={previewEffectOnGallery}
+                onClick={() => {
+                  if (activeEffectFilter === 'all') {
+                    setActiveEffectFilter('vintage');
+                    setPreviewEffectOnGallery(true);
+                  } else {
+                    setPreviewEffectOnGallery((prev) => !prev);
+                  }
+                }}
+                className={`h-8 px-3 text-xs font-medium rounded-lg border transition-colors inline-flex items-center gap-1.5 whitespace-nowrap ${
+                  previewEffectOnGallery && activeEffectFilter !== 'all'
+                    ? 'bg-[#C9A96E]/20 dark:bg-[#D4B475]/20 border-[#C9A96E] dark:border-[#D4B475] text-[#785923] dark:text-[#F3E5AB]'
+                    : 'bg-[#FAF9F6] dark:bg-[#1C1C20] border-[#E7E5E0] dark:border-[#27272A] text-[#52525B] dark:text-[#A1A1AA] hover:text-[#18181B] dark:hover:text-[#F4F4F5] hover:border-[#C9A96E] dark:hover:border-[#D4B475]'
+                }`}
+              >
+                <Eye className="w-3.5 h-3.5" aria-hidden="true" />
+                {previewEffectOnGallery && activeEffectFilter !== 'all'
+                  ? `Previewing ${PHOTO_FILTER_MAP[activeEffectFilter].label} on All`
+                  : 'Preview Look on All'}
+              </button>
+
+              {activeEffectFilter !== 'all' && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setActiveEffectFilter('all');
+                    setPreviewEffectOnGallery(false);
+                  }}
+                  className="h-8 px-2.5 text-xs font-medium rounded-lg text-[#52525B] dark:text-[#A1A1AA] hover:text-[#18181B] dark:hover:text-[#F4F4F5] hover:bg-[#F2EFE9] dark:hover:bg-[#1C1C20] transition-colors inline-flex items-center gap-1 whitespace-nowrap"
+                >
+                  <X className="w-3.5 h-3.5" aria-hidden="true" />
+                  Clear
+                </button>
+              )}
+            </div>
+          </div>
+
           {filteredPhotos.length === 0 ? (
             trimmedPhotoSearch ? (
               <div className="bg-white dark:bg-[#141416] border border-[#E7E5E0] dark:border-[#27272A] rounded-2xl p-12 text-center">
@@ -1644,6 +1910,41 @@ export default function App() {
                 >
                   Clear Search
                 </button>
+              </div>
+            ) : activeEffectFilter !== 'all' ? (
+              <div className="bg-white dark:bg-[#141416] border border-[#E7E5E0] dark:border-[#27272A] rounded-2xl p-12 text-center">
+                <p className="font-serif text-2xl text-[#18181B] dark:text-[#F4F4F5] mb-2">
+                  No {PHOTO_FILTER_MAP[activeEffectFilter].label} photographs uploaded yet
+                </p>
+                <p className="text-sm text-[#52525B] dark:text-[#A1A1AA] mb-6 max-w-lg mx-auto">
+                  Upload a moment with the {PHOTO_FILTER_MAP[activeEffectFilter].label} preset or preview the entire gallery in {PHOTO_FILTER_MAP[activeEffectFilter].label} tones right now.
+                </p>
+                <div className="flex flex-wrap items-center justify-center gap-3">
+                  <button
+                    type="button"
+                    onClick={() => setPreviewEffectOnGallery(true)}
+                    className="px-5 py-2.5 text-sm font-medium bg-white dark:bg-[#1C1C20] border border-[#C9A96E] dark:border-[#D4B475] text-[#18181B] dark:text-[#F4F4F5] rounded-lg hover:bg-[#FAF8F3] dark:hover:bg-[#232328] transition-colors inline-flex items-center gap-2"
+                  >
+                    <Eye className="w-4 h-4 text-[#9E7B3B] dark:text-[#D4B475]" aria-hidden="true" />
+                    Preview Gallery in {PHOTO_FILTER_MAP[activeEffectFilter].label}
+                  </button>
+                  <button
+                    type="button"
+                    disabled={!user && signingIn}
+                    onClick={() =>
+                      user
+                        ? openUploadModal('photo', activeEffectFilter)
+                        : void handleSignIn()
+                    }
+                    className="px-5 py-2.5 text-sm font-medium bg-[#1B4332] dark:bg-[#2D6A4F] text-white rounded-lg hover:bg-[#143326] dark:hover:bg-[#245740] disabled:opacity-60 transition-colors"
+                  >
+                    {user
+                      ? `Upload with ${PHOTO_FILTER_MAP[activeEffectFilter].label}`
+                      : signingIn
+                        ? 'Signing In...'
+                        : 'Sign In to Upload'}
+                  </button>
+                </div>
               </div>
             ) : (
               <div className="bg-white dark:bg-[#141416] border border-[#E7E5E0] dark:border-[#27272A] rounded-2xl p-12 text-center">
@@ -1712,16 +2013,34 @@ export default function App() {
                               setLaunchSlideshow(false);
                               setSelectedPhotoId(photo.id);
                             }}
-                            className="w-full block text-left focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#1B4332]"
+                            className="relative w-full block text-left focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#1B4332]"
                           >
                             <ResilientImage
-                              src={getBestMediaUrl(photo)}
+                              src={getGridThumbnailUrl(photo)}
                               alt={photo.caption || 'Wedding album moment'}
                               fallbackTitle={photo.caption}
                               width={dims.width}
                               height={dims.height}
+                              eager={idx < 4}
                               className={`w-full h-auto block object-cover ${getFocalObjectClass(photo.focalPosition)} transition-transform duration-300 group-hover:scale-[1.03]`}
                             />
+                            {activeGalleryPreviewPreset && activeGalleryPreviewPreset.previewClass && (
+                              <>
+                                <img
+                                  src={getGridThumbnailUrl(photo)}
+                                  alt=""
+                                  aria-hidden="true"
+                                  referrerPolicy="no-referrer"
+                                  className={`pointer-events-none absolute inset-0 w-full h-full object-cover ${getFocalObjectClass(photo.focalPosition)} transition-transform duration-300 group-hover:scale-[1.03] ${activeGalleryPreviewPreset.previewClass}`}
+                                />
+                                {activeGalleryPreviewPreset.vignetteClass && (
+                                  <div
+                                    aria-hidden="true"
+                                    className={`pointer-events-none absolute inset-0 ${activeGalleryPreviewPreset.vignetteClass}`}
+                                  />
+                                )}
+                              </>
+                            )}
                             <div className="absolute inset-0 bg-gradient-to-t from-black/70 via-black/15 to-transparent opacity-0 group-hover:opacity-100 transition-opacity duration-200 flex items-end justify-between p-3.5">
                               <span className="text-xs font-medium text-white">
                                 {getQualityBadgeLabel(photo)
@@ -1743,7 +2062,13 @@ export default function App() {
 
                           <button
                             type="button"
-                            onClick={() => void handleToggleFavorite(photo)}
+                            onClick={(e) => {
+                              const rect = e.currentTarget.getBoundingClientRect();
+                              void handleToggleFavorite(photo, {
+                                x: rect.left + rect.width / 2,
+                                y: rect.top + rect.height / 2,
+                              });
+                            }}
                             disabled={isToggling}
                             aria-pressed={isFavorited}
                             aria-label={
@@ -1819,7 +2144,13 @@ export default function App() {
                           <div className="flex items-center gap-2.5 shrink-0 tabular-nums">
                             <button
                               type="button"
-                              onClick={() => void handleToggleFavorite(photo)}
+                              onClick={(e) => {
+                                const rect = e.currentTarget.getBoundingClientRect();
+                                void handleToggleFavorite(photo, {
+                                  x: rect.left + rect.width / 2,
+                                  y: rect.top + rect.height / 2,
+                                });
+                              }}
                               disabled={isToggling}
                               aria-label={`${photo.favoritesCount} likes — toggle favorite`}
                               className={`inline-flex items-center gap-1 transition-colors ${
@@ -1925,6 +2256,21 @@ export default function App() {
                 </div>
               );
             })()
+          )}
+
+          {((totalPhotoCount !== null && livePhotos.length < totalPhotoCount) ||
+            livePhotos.length >= photoLimit) && (
+            <div className="mt-10 flex flex-col items-center gap-2">
+              <button
+                type="button"
+                onClick={() => setPhotoLimit((prev) => prev + 100)}
+                className="px-6 py-2.5 text-xs font-medium rounded-lg bg-white dark:bg-[#141416] border border-[#E7E5E0] dark:border-[#27272A] text-[#18181B] dark:text-[#F4F4F5] hover:border-[#1B4332] dark:hover:border-[#74C69D] transition-colors shadow-xs tabular-nums"
+              >
+                {totalPhotoCount !== null && totalPhotoCount > livePhotos.length
+                  ? `Load More Moments (Showing ${livePhotos.length} of ${totalPhotoCount})`
+                  : 'Load More Moments'}
+              </button>
+            </div>
           )}
         </section>
 
@@ -2066,7 +2412,13 @@ export default function App() {
 
                       <button
                         type="button"
-                        onClick={() => void handleToggleFavorite(video)}
+                        onClick={(e) => {
+                          const rect = e.currentTarget.getBoundingClientRect();
+                          void handleToggleFavorite(video, {
+                            x: rect.left + rect.width / 2,
+                            y: rect.top + rect.height / 2,
+                          });
+                        }}
                         disabled={isToggling}
                         aria-pressed={isFavorited}
                         aria-label={
@@ -2113,7 +2465,13 @@ export default function App() {
                         <div className="flex items-center gap-2.5 shrink-0 tabular-nums">
                           <button
                             type="button"
-                            onClick={() => void handleToggleFavorite(video)}
+                            onClick={(e) => {
+                              const rect = e.currentTarget.getBoundingClientRect();
+                              void handleToggleFavorite(video, {
+                                x: rect.left + rect.width / 2,
+                                y: rect.top + rect.height / 2,
+                              });
+                            }}
                             disabled={isToggling}
                             aria-label={`${video.favoritesCount} likes — toggle favorite`}
                             className={`inline-flex items-center gap-1 transition-colors ${
@@ -2245,7 +2603,9 @@ export default function App() {
               ) : (
                 <div className="bg-white dark:bg-[#141416] border border-[#E7E5E0] dark:border-[#27272A] rounded-2xl p-6 space-y-4">
                   <p className="text-sm text-[#52525B] dark:text-[#A1A1AA]">
-                    Sign in with Google to sign the wedding guestbook and view every guest’s written wishes in real time.
+                    {album.publicReadEnabled
+                      ? 'Browsing guestbook wishes live · Sign in with Google to add your own blessing or toast.'
+                      : 'Sign in with Google to sign the wedding guestbook and view every guest’s written wishes in real time.'}
                   </p>
                   <button
                     type="button"
@@ -2276,48 +2636,66 @@ export default function App() {
               {wishes.length === 0 ? (
                 <div className="bg-white dark:bg-[#141416] border border-[#E7E5E0] dark:border-[#27272A] rounded-2xl p-8 text-center">
                   <p className="font-serif text-xl text-[#18181B] dark:text-[#F4F4F5] mb-1.5">
-                    {user ? 'Be the first to sign the guestbook' : 'Guestbook wishes appear after sign-in'}
+                    {user || album.publicReadEnabled
+                      ? 'Be the first to sign the guestbook'
+                      : 'Guestbook wishes appear after sign-in'}
                   </p>
                   <p className="text-xs text-[#52525B] dark:text-[#A1A1AA]">
                     Write a warm note for {album.title} to start the keepsake collection.
                   </p>
                 </div>
               ) : (
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-                  {wishes.map((wish) => (
-                    <article
-                      key={wish.id}
-                      className="bg-white dark:bg-[#141416] border border-[#E7E5E0] dark:border-[#27272A] rounded-2xl p-5 flex flex-col justify-between gap-4"
-                    >
-                      <p className="font-serif text-lg text-[#18181B] dark:text-[#F4F4F5] leading-relaxed">
-                        “{wish.message}”
-                      </p>
-                      <div className="flex items-center justify-between gap-2 pt-3 border-t border-[#F2EFE9] dark:border-[#27272A] text-xs">
-                        <div className="min-w-0">
-                          <p className="font-medium text-[#18181B] dark:text-[#F4F4F5] truncate">
-                            {wish.authorName}
-                          </p>
-                          {wish.relationship && (
-                            <p className="text-[#52525B] dark:text-[#A1A1AA] truncate">
-                              {wish.relationship}
+                <>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                    {wishes.map((wish) => (
+                      <article
+                        key={wish.id}
+                        className="bg-white dark:bg-[#141416] border border-[#E7E5E0] dark:border-[#27272A] rounded-2xl p-5 flex flex-col justify-between gap-4"
+                      >
+                        <p className="font-serif text-lg text-[#18181B] dark:text-[#F4F4F5] leading-relaxed">
+                          “{wish.message}”
+                        </p>
+                        <div className="flex items-center justify-between gap-2 pt-3 border-t border-[#F2EFE9] dark:border-[#27272A] text-xs">
+                          <div className="min-w-0">
+                            <p className="font-medium text-[#18181B] dark:text-[#F4F4F5] truncate">
+                              {wish.authorName}
                             </p>
+                            {wish.relationship && (
+                              <p className="text-[#52525B] dark:text-[#A1A1AA] truncate">
+                                {wish.relationship}
+                              </p>
+                            )}
+                          </div>
+                          {isAdmin && (
+                            <button
+                              type="button"
+                              onClick={() => void handleDeleteWish(wish.id)}
+                              disabled={deletingWishId === wish.id}
+                              aria-label="Remove guestbook wish"
+                              className="p-1.5 rounded-lg text-[#991B1B] dark:text-[#FCA5A5] hover:bg-[#FEF2F2] dark:hover:bg-[#450A0A]/40 disabled:opacity-50 shrink-0"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" aria-hidden="true" />
+                            </button>
                           )}
                         </div>
-                        {isAdmin && (
-                          <button
-                            type="button"
-                            onClick={() => void handleDeleteWish(wish.id)}
-                            disabled={deletingWishId === wish.id}
-                            aria-label="Remove guestbook wish"
-                            className="p-1.5 rounded-lg text-[#991B1B] dark:text-[#FCA5A5] hover:bg-[#FEF2F2] dark:hover:bg-[#450A0A]/40 disabled:opacity-50 shrink-0"
-                          >
-                            <Trash2 className="w-3.5 h-3.5" aria-hidden="true" />
-                          </button>
-                        )}
-                      </div>
-                    </article>
-                  ))}
-                </div>
+                      </article>
+                    ))}
+                  </div>
+                  {((totalWishCount !== null && wishes.length < totalWishCount) ||
+                    wishes.length >= wishLimit) && (
+                    <div className="pt-2 flex justify-center">
+                      <button
+                        type="button"
+                        onClick={() => setWishLimit((prev) => prev + 100)}
+                        className="px-5 py-2 text-xs font-medium rounded-lg bg-white dark:bg-[#141416] border border-[#E7E5E0] dark:border-[#27272A] text-[#18181B] dark:text-[#F4F4F5] hover:border-[#1B4332] dark:hover:border-[#74C69D] transition-colors tabular-nums"
+                      >
+                        {totalWishCount !== null && totalWishCount > wishes.length
+                          ? `Load More Wishes (Showing ${wishes.length} of ${totalWishCount})`
+                          : 'Load More Wishes'}
+                      </button>
+                    </div>
+                  )}
+                </>
               )}
             </div>
           </div>
@@ -2438,11 +2816,13 @@ export default function App() {
         open={showUploadModal}
         user={user}
         initialMode={uploadInitialMode}
+        initialFilter={uploadInitialFilter}
         albumTitle={album.title}
         albumSubtitle={album.subtitle}
         passcodeRequired={passcodeRequired}
         passcodeSha256={album.passcodeSha256}
         passcodeUnlocked={passcodeUnlocked}
+        serverPasscodeConfigured={serverPasscodeStatus.configured}
         onUnlockPasscode={handleUnlockPasscode}
         onClose={() => setShowUploadModal(false)}
         onUploaded={(newId) => {
@@ -2460,7 +2840,12 @@ export default function App() {
         favoritedPhotoIds={favoritedPhotoIds}
         matchingRequest={matchingRequestForSelected}
         initialSlideshow={launchSlideshow}
-        onToggleFavorite={(p) => void handleToggleFavorite(p)}
+        initialFilterId={
+          previewEffectOnGallery && activeEffectFilter !== 'all'
+            ? activeEffectFilter
+            : 'original'
+        }
+        onToggleFavorite={(p, origin) => void handleToggleFavorite(p, origin)}
         onSelectPhoto={(p) => setSelectedPhotoId(p.id)}
         onClose={() => {
           setLaunchSlideshow(false);
@@ -2486,6 +2871,7 @@ export default function App() {
         photos={allPhotos}
         wishes={wishes}
         isSignedIn={Boolean(user)}
+        publicReadEnabled={Boolean(album.publicReadEnabled)}
         onClose={() => setShowGuestbookModal(false)}
       />
 

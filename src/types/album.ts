@@ -1,3 +1,5 @@
+import type { PhotoFilterId } from '../utils/photoFilters';
+
 export type WeddingChapter =
   | 'ceremony'
   | 'cocktail'
@@ -108,6 +110,15 @@ export function getBestMediaUrl(
   return photo.upscaledUrl || photo.imageUrl;
 }
 
+export function getGridThumbnailUrl(
+  photo: Pick<PhotoRecord, 'mediaType' | 'thumbnailUrl' | 'imageUrl'>
+): string {
+  if (photo.mediaType === 'video') {
+    return photo.thumbnailUrl || '';
+  }
+  return photo.thumbnailUrl || photo.imageUrl;
+}
+
 export function getBestMediaDimensions(
   photo: Pick<PhotoRecord, 'width' | 'height' | 'upscaledWidth' | 'upscaledHeight'>
 ): { width: number; height: number } {
@@ -146,6 +157,7 @@ export interface PhotoRecord {
   isFeatured?: boolean;
   focalPosition?: FocalPosition;
   mediaType?: MediaType;
+  filterId?: PhotoFilterId;
   durationSeconds?: number;
   thumbnailUrl?: string;
   upscaledUrl?: string;
@@ -169,6 +181,37 @@ export interface CommentRecord {
   authorName: string;
   authorAvatar: string;
   body: string;
+  createdAtMs: number;
+}
+
+export type CommentReactionKey =
+  | 'cheers'
+  | 'clap'
+  | 'tears'
+  | 'heart'
+  | 'sparkle'
+  | 'party';
+
+export const PHOTO_COMMENT_REACTIONS: {
+  key: CommentReactionKey;
+  emoji: string;
+  label: string;
+}[] = [
+  { key: 'cheers', emoji: '🥂', label: 'Cheers' },
+  { key: 'clap', emoji: '👏', label: 'Applause' },
+  { key: 'tears', emoji: '🥹', label: 'Happy Tears' },
+  { key: 'heart', emoji: '❤️', label: 'Love' },
+  { key: 'sparkle', emoji: '✨', label: 'Magical' },
+  { key: 'party', emoji: '🎉', label: 'Celebrate' },
+];
+
+export interface PhotoReactionRecord {
+  id: string;
+  photoId: string;
+  commentId: string;
+  emojiKey: CommentReactionKey;
+  userUid: string;
+  userName: string;
   createdAtMs: number;
 }
 
@@ -196,6 +239,7 @@ export interface AlbumRecord {
   heroFocalPosition?: FocalPosition;
   passcodeEnabled: boolean;
   passcodeSha256: string;
+  publicReadEnabled?: boolean;
   activeTrackId?: string;
   seededHighlights: boolean;
 }

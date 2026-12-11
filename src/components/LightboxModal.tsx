@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { User } from 'firebase/auth';
 import {
   collection,
@@ -12,6 +12,7 @@ import {
   ChevronRight,
   Clock,
   Download,
+  Eye,
   Heart,
   Image as ImageIcon,
   Lock,
@@ -24,6 +25,8 @@ import {
   RotateCcw,
   RotateCw,
   Send,
+  SlidersHorizontal,
+  SmilePlus,
   Sparkles,
   Star,
   Trash2,
@@ -42,6 +45,7 @@ import {
   postPhotoComment,
   submitRemovalRequest,
   togglePhotoFeatured,
+  togglePhotoReaction,
   updateAlbumHeroMedia,
   updatePhotoFocalPosition,
   updatePhotoTags,
@@ -53,13 +57,22 @@ import {
   getBestMediaDimensions,
   getBestMediaUrl,
   getQualityBadgeLabel,
+  PHOTO_COMMENT_REACTIONS,
   type AlbumRecord,
+  type CommentReactionKey,
   type CommentRecord,
   type FocalPosition,
+  type PhotoReactionRecord,
   type PhotoRecord,
   type RemovalRequestRecord,
 } from '../types/album';
 import { ambientAudio } from '../utils/ambientAudio';
+import {
+  getFilterOpacityClass,
+  PHOTO_FILTER_MAP,
+  PHOTO_FILTER_PRESETS,
+  type PhotoFilterId,
+} from '../utils/photoFilters';
 import { ResilientImage } from './ResilientImage';
 
 interface LightboxModalProps {
@@ -71,7 +84,8 @@ interface LightboxModalProps {
   favoritedPhotoIds: Set<string>;
   matchingRequest?: RemovalRequestRecord;
   initialSlideshow?: boolean;
-  onToggleFavorite: (photo: PhotoRecord) => void;
+  initialFilterId?: PhotoFilterId;
+  onToggleFavorite: (photo: PhotoRecord, origin?: { x: number; y: number }) => void;
   onSelectPhoto: (photo: PhotoRecord) => void;
   onClose: () => void;
   onRequireSignIn: () => void;
@@ -102,14 +116,19 @@ export function LightboxModal({
   favoritedPhotoIds,
   matchingRequest,
   initialSlideshow = false,
+  initialFilterId = 'original',
   onToggleFavorite,
   onSelectPhoto,
   onClose,
   onRequireSignIn,
 }: LightboxModalProps) {
   const [comments, setComments] = useState<CommentRecord[]>([]);
+  const [reactions, setReactions] = useState<PhotoReactionRecord[]>([]);
+  const [togglingReactionKeys, setTogglingReactionKeys] = useState<Set<string>>(() => new Set());
+  const [openReactionMenuCommentId, setOpenReactionMenuCommentId] = useState<string | null>(null);
   const [commentBody, setCommentBody] = useState('');
   const [postingComment, setPostingComment] = useState(false);
+  const commentInputRef = useRef<HTMLInputElement | null>(null);
 
   const [showRequestForm, setShowRequestForm] = useState(false);
   const [removalReason, setRemovalReason] = useState('');
@@ -135,9 +154,14 @@ export function LightboxModal({
   const [musicEnabled, setMusicEnabled] = useState(false);
   const [videoLooping, setVideoLooping] = useState(true);
   const [rotationDeg, setRotationDeg] = useState<0 | 90 | 180 | 270>(0);
+  const [activeFilterId, setActiveFilterId] = useState<PhotoFilterId>('original');
+  const [filterIntensity, setFilterIntensity] = useState<number>(1);
+  const [showFiltersPanel, setShowFiltersPanel] = useState(false);
+  const [comparingOriginal, setComparingOriginal] = useState(false);
   const [outgoingSlide, setOutgoingSlide] = useState<{ id: string; url: string; caption: string } | null>(null);
   const prevSlideRef = useRef<{ id: string; url: string; caption: string } | null>(null);
   const containerRef = useRef<HTMLDivElement | null>(null);
+  const videoRef = useRef<HTMLVideoElement | null>(null);
   const enteredBrowserFullscreenRef = useRef(false);
   const onSelectPhotoRef = useRef(onSelectPhoto);
   const photosRef = useRef(photos);
@@ -187,9 +211,20 @@ export function LightboxModal({
       setSlideshowActive(false);
       setSlideshowPaused(false);
       setMusicEnabled(false);
+      setActiveFilterId('original');
+      setFilterIntensity(1);
+      setShowFiltersPanel(false);
+      setComparingOriginal(false);
       ambientAudio.stop('lightbox');
     }
   }, [Boolean(photo), initialSlideshow]);
+
+  useEffect(() => {
+    if (photo && initialFilterId && initialFilterId !== 'original') {
+      setActiveFilterId(initialFilterId);
+      setFilterIntensity(1);
+    }
+  }, [Boolean(photo), initialFilterId]);
 
   useEffect(() => {
     if (photo && slideshowActive && !slideshowPaused && musicEnabled) {
@@ -268,6 +303,8 @@ export function LightboxModal({
     setUpscaleProgress(0);
     setQualityView('best');
     setRotationDeg(0);
+    setComparingOriginal(false);
+    setOpenReactionMenuCommentId(null);
   }, [photoId]);
 
   useEffect(() => {
@@ -314,8 +351,21 @@ export function LightboxModal({
     return () => window.removeEventListener('keydown', handleKey);
   }, [photo, photos, slideshowActive, exitSlideshow, handleCloseModal, onSelectPhoto]);
 
+  const isVideoSlide = photo?.mediaType === 'video';
+
   useEffect(() => {
-    if (!photoId || !slideshowActive || slideshowPaused || photos.length <= 1) {
+    if (!slideshowActive || !isVideoSlide) return;
+    const vid = videoRef.current;
+    if (!vid) return;
+    if (slideshowPaused) {
+      vid.pause();
+    } else {
+      void vid.play().catch(() => {});
+    }
+  }, [slideshowActive, slideshowPaused, photoId, isVideoSlide]);
+
+  useEffect(() => {
+    if (!photoId || !slideshowActive || slideshowPaused || photos.length <= 1 || isVideoSlide) {
       return;
     }
 
@@ -338,10 +388,12 @@ export function LightboxModal({
       window.clearInterval(countdownInterval);
       window.clearTimeout(timer);
     };
-  }, [photoId, photos.length, slideshowActive, slideshowPaused, slideIntervalMs]);
+  }, [photoId, isVideoSlide, photos.length, slideshowActive, slideshowPaused, slideIntervalMs]);
+
+  const canReadComments = Boolean(user || album?.publicReadEnabled);
 
   useEffect(() => {
-    if (!photoId || !user || isPreviewOnly) {
+    if (!photoId || !canReadComments || isPreviewOnly) {
       setComments([]);
       return;
     }
@@ -371,12 +423,98 @@ export function LightboxModal({
         setComments(items);
       },
       (error) => {
+        const code = (error as { code?: string } | null)?.code;
+        if (!user && code === 'permission-denied') {
+          setComments([]);
+          return;
+        }
         handleFirestoreError(error, OperationType.LIST, path);
       }
     );
 
     return unsubscribe;
-  }, [photoId, user, isPreviewOnly]);
+  }, [photoId, user, canReadComments, isPreviewOnly]);
+
+  useEffect(() => {
+    if (!photoId || !canReadComments || isPreviewOnly) {
+      setReactions([]);
+      return;
+    }
+
+    const path = `photos/${photoId}/reactions`;
+    const reactionsQuery = query(
+      collection(db, 'photos', photoId, 'reactions'),
+      limit(200)
+    );
+
+    const unsubscribe = onSnapshot(
+      reactionsQuery,
+      (snapshot) => {
+        const items: PhotoReactionRecord[] = snapshot.docs.map((docSnap) => {
+          const d = docSnap.data();
+          return {
+            id: docSnap.id,
+            photoId: String(d.photoId || photoId),
+            commentId: String(d.commentId || ''),
+            emojiKey: (d.emojiKey || 'cheers') as CommentReactionKey,
+            userUid: String(d.userUid || ''),
+            userName: String(d.userName || 'Guest'),
+            createdAtMs: d.createdAt?.toMillis ? d.createdAt.toMillis() : Date.now(),
+          };
+        });
+        setReactions(items);
+      },
+      (error) => {
+        const code = (error as { code?: string } | null)?.code;
+        if (!user && code === 'permission-denied') {
+          setReactions([]);
+          return;
+        }
+        handleFirestoreError(error, OperationType.LIST, path);
+      }
+    );
+
+    return unsubscribe;
+  }, [photoId, user, canReadComments, isPreviewOnly]);
+
+  const reactionsByTarget = useMemo(() => {
+    const map = new Map<
+      string,
+      Record<CommentReactionKey, { count: number; reactedByMe: boolean; names: string[] }>
+    >();
+
+    const ensureBucket = (targetKey: string) => {
+      let existing = map.get(targetKey);
+      if (!existing) {
+        existing = {
+          cheers: { count: 0, reactedByMe: false, names: [] },
+          clap: { count: 0, reactedByMe: false, names: [] },
+          tears: { count: 0, reactedByMe: false, names: [] },
+          heart: { count: 0, reactedByMe: false, names: [] },
+          sparkle: { count: 0, reactedByMe: false, names: [] },
+          party: { count: 0, reactedByMe: false, names: [] },
+        };
+        map.set(targetKey, existing);
+      }
+      return existing;
+    };
+
+    for (const r of reactions) {
+      const targetKey = r.commentId || 'photo';
+      const bucket = ensureBucket(targetKey);
+      const entry = bucket[r.emojiKey];
+      if (!entry) continue;
+      entry.count += 1;
+      if (r.userName) {
+        entry.names.push(r.userName);
+      }
+      if (user && r.userUid === user.uid) {
+        entry.reactedByMe = true;
+      }
+    }
+
+    return map;
+  }, [reactions, user]);
 
   if (!photo) return null;
 
@@ -392,6 +530,25 @@ export function LightboxModal({
     ? { width: photo.width, height: photo.height }
     : getBestMediaDimensions(photo);
   const activeQualityLabel = showingOriginal ? 'Original' : getQualityBadgeLabel(photo);
+  const activeFilterPreset = PHOTO_FILTER_MAP[activeFilterId] || PHOTO_FILTER_MAP.original;
+  const isFilterApplied =
+    photo.mediaType !== 'video' &&
+    activeFilterId !== 'original' &&
+    filterIntensity > 0.01;
+  const showFilteredLayer = isFilterApplied && !comparingOriginal;
+  const filterOpacityClass = getFilterOpacityClass(filterIntensity);
+  const imageOrientationClass =
+    rotationDeg === 90
+      ? slideshowActive
+        ? 'rotate-90 max-w-[78vh] max-h-[78vw]'
+        : 'rotate-90 max-w-[60vh] max-h-[68vw] lg:max-w-[64vh] lg:max-h-[44vw]'
+      : rotationDeg === 180
+        ? 'rotate-180 max-h-full max-w-full'
+        : rotationDeg === 270
+          ? slideshowActive
+            ? 'rotate-[270deg] max-w-[78vh] max-h-[78vw]'
+            : 'rotate-[270deg] max-w-[60vh] max-h-[68vw] lg:max-w-[64vh] lg:max-h-[44vw]'
+          : 'rotate-0 max-h-full max-w-full';
 
   const rotateLeft = () =>
     setRotationDeg((prev) => ((prev + 270) % 360) as 0 | 90 | 180 | 270);
@@ -413,7 +570,17 @@ export function LightboxModal({
     setDownloading(true);
     setActionError('');
     try {
-      await downloadSinglePhoto(photo, showingOriginal);
+      await downloadSinglePhoto(
+        photo,
+        showingOriginal,
+        photo.mediaType === 'video'
+          ? undefined
+          : {
+              filterId: activeFilterId,
+              filterIntensity,
+              rotationDeg,
+            }
+      );
     } catch (err) {
       setActionError(err instanceof Error ? err.message : 'Unable to download photograph.');
     } finally {
@@ -569,6 +736,55 @@ export function LightboxModal({
     }
   };
 
+  const handleToggleReaction = async (
+    commentId: string,
+    emojiKey: CommentReactionKey
+  ) => {
+    if (isPreviewOnly) return;
+    if (!user) {
+      onRequireSignIn();
+      return;
+    }
+    const targetKey = commentId || 'photo';
+    const stateKey = `${targetKey}_${emojiKey}`;
+    if (togglingReactionKeys.has(stateKey)) return;
+
+    const currentlyReacted = Boolean(
+      reactionsByTarget.get(targetKey)?.[emojiKey]?.reactedByMe
+    );
+
+    setTogglingReactionKeys((prev) => new Set(prev).add(stateKey));
+    setActionError('');
+    try {
+      await togglePhotoReaction({
+        user,
+        photoId: photo.id,
+        commentId,
+        emojiKey,
+        currentlyReacted,
+      });
+      if (commentId) {
+        setOpenReactionMenuCommentId((curr) => (curr === commentId ? null : curr));
+      }
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : 'Unable to save reaction.');
+    } finally {
+      setTogglingReactionKeys((prev) => {
+        const next = new Set(prev);
+        next.delete(stateKey);
+        return next;
+      });
+    }
+  };
+
+  const handleInsertEmojiIntoNote = (emoji: string) => {
+    setCommentBody((prev) => {
+      const next = prev && !/\s$/.test(prev) ? `${prev} ${emoji}` : `${prev}${emoji}`;
+      return next.slice(0, FIELD_LIMITS.COMMENT_MAX);
+    });
+    commentInputRef.current?.focus();
+  };
+
   const handleRemovalRequestSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!user || isPreviewOnly || submittingRemoval) return;
@@ -599,6 +815,7 @@ export function LightboxModal({
           adminUser: user,
           request: matchingRequest,
           adminNote: adminNote || 'Approved by host',
+          photo,
         });
       } else {
         await adminDeletePhotoDirect({ adminUser: user, photo });
@@ -659,12 +876,18 @@ export function LightboxModal({
         >
           {photo.mediaType === 'video' ? (
             <video
+              ref={videoRef}
               key={`${photo.id}-${showingOriginal ? 'orig' : 'best'}`}
               src={activeMediaUrl}
               poster={photo.thumbnailUrl || undefined}
               controls
               autoPlay
-              loop={videoLooping}
+              loop={slideshowActive && photos.length > 1 ? false : videoLooping}
+              onEnded={() => {
+                if (slideshowActive && !slideshowPaused && photos.length > 1) {
+                  goNext();
+                }
+              }}
               playsInline
               className="max-h-full max-w-full object-contain"
             />
@@ -674,13 +897,22 @@ export function LightboxModal({
                 <div
                   key={`outgoing-${outgoingSlide.id}`}
                   aria-hidden="true"
-                  className="absolute inset-0 flex items-center justify-center pointer-events-none opacity-0 transition-opacity duration-700"
+                  className="absolute inset-0 flex items-center justify-center pointer-events-none animate-cinematic-fade-out"
                 >
                   <img
                     src={outgoingSlide.url}
                     alt=""
+                    referrerPolicy="no-referrer"
                     className="max-h-full max-w-full object-contain select-none"
                   />
+                  {showFilteredLayer && (
+                    <img
+                      src={outgoingSlide.url}
+                      alt=""
+                      referrerPolicy="no-referrer"
+                      className={`pointer-events-none absolute inset-0 m-auto max-h-full max-w-full object-contain select-none ${activeFilterPreset.previewClass} ${filterOpacityClass}`}
+                    />
+                  )}
                 </div>
               )}
               <div
@@ -690,7 +922,7 @@ export function LightboxModal({
                 }`}
               >
                 <div
-                  className={`w-full h-full flex items-center justify-center ${
+                  className={`relative w-full h-full flex items-center justify-center ${
                     slideshowActive && rotationDeg === 0
                       ? `${currentIndex % 2 === 0 ? 'animate-ken-burns-a' : 'animate-ken-burns-b'} ${
                           slideshowPaused ? 'animate-ken-burns-paused' : ''
@@ -702,22 +934,25 @@ export function LightboxModal({
                     src={activeMediaUrl}
                     alt={photo.caption || 'Wedding moment'}
                     fallbackTitle={photo.caption}
-                    className={`object-contain select-none transition-transform duration-300 ease-out ${
-                      rotationDeg === 90
-                        ? slideshowActive
-                          ? 'rotate-90 max-w-[78vh] max-h-[78vw]'
-                          : 'rotate-90 max-w-[60vh] max-h-[68vw] lg:max-w-[64vh] lg:max-h-[44vw]'
-                        : rotationDeg === 180
-                          ? 'rotate-180 max-h-full max-w-full'
-                          : rotationDeg === 270
-                            ? slideshowActive
-                              ? 'rotate-[270deg] max-w-[78vh] max-h-[78vw]'
-                              : 'rotate-[270deg] max-w-[60vh] max-h-[68vw] lg:max-w-[64vh] lg:max-h-[44vw]'
-                            : 'rotate-0 max-h-full max-w-full'
-                    }`}
+                    className={`object-contain select-none transition-transform duration-300 ease-out ${imageOrientationClass}`}
                   />
+                  {showFilteredLayer && (
+                    <img
+                      src={activeMediaUrl}
+                      alt=""
+                      aria-hidden="true"
+                      referrerPolicy="no-referrer"
+                      className={`pointer-events-none absolute inset-0 m-auto object-contain select-none transition-all duration-300 ease-out ${imageOrientationClass} ${activeFilterPreset.previewClass} ${filterOpacityClass}`}
+                    />
+                  )}
                 </div>
               </div>
+              {showFilteredLayer && activeFilterPreset.vignetteClass && (
+                <div
+                  aria-hidden="true"
+                  className={`pointer-events-none absolute inset-0 ${activeFilterPreset.vignetteClass} ${filterOpacityClass}`}
+                />
+              )}
             </div>
           )}
 
@@ -756,7 +991,7 @@ export function LightboxModal({
                   ))}
                 </div>
 
-                {photo.mediaType === 'video' && (
+                {photo.mediaType === 'video' ? (
                   <button
                     type="button"
                     onClick={() => setVideoLooping((prev) => !prev)}
@@ -770,6 +1005,23 @@ export function LightboxModal({
                   >
                     <Repeat className="w-3.5 h-3.5" aria-hidden="true" />
                     <span className="hidden md:inline">{videoLooping ? 'Loop On' : 'Loop Off'}</span>
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => setShowFiltersPanel((prev) => !prev)}
+                    aria-pressed={showFiltersPanel || isFilterApplied}
+                    aria-label="Toggle photo filters"
+                    className={`h-10 px-3 rounded-lg text-xs font-medium inline-flex items-center gap-1.5 transition-colors whitespace-nowrap ${
+                      showFiltersPanel || isFilterApplied
+                        ? 'bg-[#2D6A4F] text-white'
+                        : 'bg-white/15 text-white hover:bg-white/25'
+                    }`}
+                  >
+                    <SlidersHorizontal className="w-3.5 h-3.5" aria-hidden="true" />
+                    <span className="hidden md:inline">
+                      {isFilterApplied ? activeFilterPreset.label : 'Filters'}
+                    </span>
                   </button>
                 )}
 
@@ -805,7 +1057,13 @@ export function LightboxModal({
 
                 <button
                   type="button"
-                  onClick={() => onToggleFavorite(photo)}
+                  onClick={(e) => {
+                    const rect = e.currentTarget.getBoundingClientRect();
+                    onToggleFavorite(photo, {
+                      x: rect.left + rect.width / 2,
+                      y: rect.top + rect.height / 2,
+                    });
+                  }}
                   aria-label={isFavorited ? 'Remove from favorites' : 'Bookmark as favorite'}
                   className={`h-10 px-3.5 rounded-lg text-xs font-medium inline-flex items-center gap-1.5 transition-colors whitespace-nowrap ${
                     isFavorited
@@ -916,6 +1174,20 @@ export function LightboxModal({
                         {rotationDeg !== 0 && <span>{rotationDeg}°</span>}
                       </button>
                     </div>
+                    <button
+                      type="button"
+                      onClick={() => setShowFiltersPanel((prev) => !prev)}
+                      aria-pressed={showFiltersPanel || isFilterApplied}
+                      aria-label="Toggle Vintage, Sepia & film photo filters"
+                      className={`h-10 px-3 rounded-lg text-xs font-medium inline-flex items-center gap-1.5 transition-colors whitespace-nowrap ${
+                        showFiltersPanel || isFilterApplied
+                          ? 'bg-[#1B4332] text-white hover:bg-[#143326]'
+                          : 'bg-black/70 text-white hover:bg-black'
+                      }`}
+                    >
+                      <SlidersHorizontal className="w-3.5 h-3.5" aria-hidden="true" />
+                      <span>{isFilterApplied ? activeFilterPreset.label : 'Filters'}</span>
+                    </button>
                   </>
                 )}
                 <button
@@ -963,6 +1235,156 @@ export function LightboxModal({
             </button>
           )}
 
+          {/* Interactive Darkroom Filter Drawer (Vintage, Sepia & Film Tones) */}
+          {photo.mediaType !== 'video' && showFiltersPanel && (
+            <div
+              className={
+                slideshowActive
+                  ? 'absolute top-[74px] inset-x-4 mx-auto max-w-2xl z-20 rounded-xl bg-black/85 backdrop-blur-md border border-white/15 px-4 py-3 shadow-2xl space-y-2.5'
+                  : 'absolute bottom-3 inset-x-3 z-20 rounded-xl bg-black/85 backdrop-blur-md border border-white/15 px-3.5 py-3 shadow-2xl space-y-2.5'
+              }
+              role="region"
+              aria-label="Lightbox photo filters"
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2 text-xs text-white">
+                  <SlidersHorizontal className="w-3.5 h-3.5 text-[#74C69D]" aria-hidden="true" />
+                  <span className="font-medium">Photo Filters</span>
+                  <span aria-hidden="true" className="text-white/40">
+                    ·
+                  </span>
+                  <span className="text-white/85 tabular-nums">
+                    {activeFilterPreset.label}
+                    {isFilterApplied ? ` ${Math.round(filterIntensity * 100)}%` : ''}
+                  </span>
+                </div>
+
+                <div className="flex items-center gap-2">
+                  {isFilterApplied && (
+                    <button
+                      type="button"
+                      onPointerDown={() => setComparingOriginal(true)}
+                      onPointerUp={() => setComparingOriginal(false)}
+                      onPointerLeave={() => setComparingOriginal(false)}
+                      onPointerCancel={() => setComparingOriginal(false)}
+                      onKeyDown={(e) => {
+                        if (e.key === ' ' || e.key === 'Enter') {
+                          setComparingOriginal(true);
+                        }
+                      }}
+                      onKeyUp={() => setComparingOriginal(false)}
+                      onBlur={() => setComparingOriginal(false)}
+                      aria-pressed={comparingOriginal}
+                      className={`px-2.5 py-1 text-[11px] font-medium rounded-md border inline-flex items-center gap-1 whitespace-nowrap select-none transition-colors ${
+                        comparingOriginal
+                          ? 'bg-white border-white text-[#18181B]'
+                          : 'bg-white/10 border-white/20 text-white hover:bg-white/20'
+                      }`}
+                    >
+                      <Eye className="w-3 h-3" aria-hidden="true" />
+                      {comparingOriginal ? 'Showing Original' : 'Hold to Compare'}
+                    </button>
+                  )}
+
+                  {activeFilterId !== 'original' && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setActiveFilterId('original');
+                        setFilterIntensity(1);
+                        setComparingOriginal(false);
+                      }}
+                      className="px-2 py-1 text-[11px] font-medium text-white/80 hover:text-white whitespace-nowrap transition-colors"
+                    >
+                      Reset
+                    </button>
+                  )}
+
+                  <button
+                    type="button"
+                    onClick={() => setShowFiltersPanel(false)}
+                    aria-label="Hide photo filters"
+                    className="w-7 h-7 rounded-md text-white/75 hover:text-white hover:bg-white/10 flex items-center justify-center transition-colors"
+                  >
+                    <X className="w-4 h-4" />
+                  </button>
+                </div>
+              </div>
+
+              <div
+                className="flex items-start gap-2.5 overflow-x-auto pb-1 pt-0.5"
+                role="radiogroup"
+                aria-label="Choose a photo filter"
+              >
+                {PHOTO_FILTER_PRESETS.map((preset) => {
+                  const isActive = activeFilterId === preset.id;
+                  return (
+                    <button
+                      key={preset.id}
+                      type="button"
+                      role="radio"
+                      aria-checked={isActive}
+                      onClick={() => {
+                        setActiveFilterId(preset.id);
+                        if (preset.id === 'original') {
+                          setFilterIntensity(1);
+                        } else if (activeFilterId === 'original' || filterIntensity <= 0.05) {
+                          setFilterIntensity(1);
+                        }
+                      }}
+                      className="w-14 shrink-0 flex flex-col items-center gap-1 group focus:outline-none"
+                    >
+                      <span
+                        className={`w-14 h-14 rounded-lg overflow-hidden bg-[#18181B] block transition-all ${
+                          isActive
+                            ? 'ring-2 ring-[#74C69D] ring-offset-2 ring-offset-black'
+                            : 'border border-white/20 group-hover:border-white/60'
+                        }`}
+                      >
+                        <img
+                          src={activeMediaUrl}
+                          alt=""
+                          referrerPolicy="no-referrer"
+                          className={`w-full h-full object-cover ${preset.previewClass}`}
+                        />
+                      </span>
+                      <span
+                        className={`text-[11px] leading-tight whitespace-nowrap transition-colors ${
+                          isActive
+                            ? 'font-semibold text-[#74C69D]'
+                            : 'font-medium text-white/80 group-hover:text-white'
+                        }`}
+                      >
+                        {preset.label}
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+
+              {activeFilterId !== 'original' && (
+                <label className="flex items-center gap-2.5 text-xs text-white/85 pt-0.5">
+                  <span className="text-[11px] font-medium whitespace-nowrap">
+                    Filter Strength
+                  </span>
+                  <input
+                    type="range"
+                    min={0}
+                    max={100}
+                    step={5}
+                    value={Math.round(filterIntensity * 100)}
+                    onChange={(e) => setFilterIntensity(Number(e.target.value) / 100)}
+                    aria-label="Lightbox filter strength percentage"
+                    className="flex-1 max-w-xs accent-[#74C69D]"
+                  />
+                  <span className="w-10 text-right tabular-nums text-[11px] font-medium text-white">
+                    {Math.round(filterIntensity * 100)}%
+                  </span>
+                </label>
+              )}
+            </div>
+          )}
+
           {/* Bottom Caption Overlay in Slideshow Mode */}
           {slideshowActive && (
             <div className="absolute bottom-0 inset-x-0 bg-gradient-to-t from-black/85 via-black/45 to-transparent px-6 pt-12 pb-6">
@@ -980,7 +1402,9 @@ export function LightboxModal({
                     ? 'Single moment in view'
                     : slideshowPaused
                       ? 'Slideshow paused · Press Space or click Resume'
-                      : `Auto-playing every ${activeIntervalLabel} · Next in ${secondsRemaining}s · Press Space to pause`}
+                      : photo.mediaType === 'video'
+                        ? 'Playing video clip · Advances when finished · Press Space to pause'
+                        : `Auto-playing every ${activeIntervalLabel} · Next in ${secondsRemaining}s · Press Space to pause`}
                 </p>
               </div>
             </div>
@@ -1023,7 +1447,13 @@ export function LightboxModal({
                 <div className="flex flex-wrap items-center gap-2.5 mt-3">
                   <button
                     type="button"
-                    onClick={() => onToggleFavorite(photo)}
+                    onClick={(e) => {
+                      const rect = e.currentTarget.getBoundingClientRect();
+                      onToggleFavorite(photo, {
+                        x: rect.left + rect.width / 2,
+                        y: rect.top + rect.height / 2,
+                      });
+                    }}
                     aria-pressed={isFavorited}
                     className={`h-9 px-3 rounded-lg text-xs font-medium inline-flex items-center gap-1.5 border transition-colors whitespace-nowrap shrink-0 ${
                       isFavorited
@@ -1078,6 +1508,19 @@ export function LightboxModal({
                         <RotateCw className="w-3.5 h-3.5" aria-hidden="true" />
                         {rotationDeg !== 0 ? `Rotate (${rotationDeg}°)` : 'Rotate'}
                       </button>
+                      <button
+                        type="button"
+                        onClick={() => setShowFiltersPanel((prev) => !prev)}
+                        aria-pressed={showFiltersPanel || isFilterApplied}
+                        className={`h-9 px-3 rounded-lg text-xs font-medium inline-flex items-center gap-1.5 border transition-colors whitespace-nowrap shrink-0 ${
+                          showFiltersPanel || isFilterApplied
+                            ? 'bg-[#EEF5F0] dark:bg-[#1B4332]/30 border-[#B7D7C4] dark:border-[#2D6A4F] text-[#1B4332] dark:text-[#74C69D]'
+                            : 'bg-[#FAF9F6] dark:bg-[#1C1C20] border-[#E7E5E0] dark:border-[#27272A] text-[#18181B] dark:text-[#F4F4F5] hover:border-[#1B4332] dark:hover:border-[#74C69D]'
+                        }`}
+                      >
+                        <SlidersHorizontal className="w-3.5 h-3.5" aria-hidden="true" />
+                        {isFilterApplied ? `Filter: ${activeFilterPreset.label}` : 'Filters'}
+                      </button>
                     </>
                   )}
 
@@ -1088,7 +1531,13 @@ export function LightboxModal({
                     className="h-9 px-3 rounded-lg text-xs font-medium inline-flex items-center gap-1.5 bg-[#FAF9F6] dark:bg-[#1C1C20] border border-[#E7E5E0] dark:border-[#27272A] text-[#18181B] dark:text-[#F4F4F5] hover:border-[#1B4332] dark:hover:border-[#74C69D] transition-colors whitespace-nowrap shrink-0 disabled:opacity-50"
                   >
                     <Download className="w-3.5 h-3.5 text-[#1B4332] dark:text-[#74C69D]" aria-hidden="true" />
-                    {downloading ? 'Saving...' : hasUpscaled && !showingOriginal ? 'Save 4K' : 'Save'}
+                    {downloading
+                      ? 'Saving...'
+                      : isFilterApplied
+                        ? `Save ${activeFilterPreset.label}`
+                        : hasUpscaled && !showingOriginal
+                          ? 'Save 4K'
+                          : 'Save'}
                   </button>
 
                   {!isPreviewOnly && user && (isAdmin || isUploader) && !hasUpscaled && (
@@ -1282,7 +1731,44 @@ export function LightboxModal({
                 </h3>
               </div>
 
-              {!user ? (
+              {canReadComments && !isPreviewOnly && (
+                <div className="flex flex-wrap items-center gap-1.5" role="group" aria-label="Quick moment reactions">
+                  {PHOTO_COMMENT_REACTIONS.map((preset) => {
+                    const stat = reactionsByTarget.get('photo')?.[preset.key];
+                    const count = stat?.count || 0;
+                    const reacted = Boolean(stat?.reactedByMe);
+                    const stateKey = `photo_${preset.key}`;
+                    const busy = togglingReactionKeys.has(stateKey);
+                    const tooltip =
+                      stat && stat.names.length > 0
+                        ? `${preset.label} · ${stat.names.slice(0, 6).join(', ')}${stat.names.length > 6 ? ` +${stat.names.length - 6}` : ''}`
+                        : `React with ${preset.label}`;
+                    return (
+                      <button
+                        key={preset.key}
+                        type="button"
+                        disabled={busy}
+                        onClick={() => void handleToggleReaction('', preset.key)}
+                        aria-pressed={reacted}
+                        aria-label={`${preset.label} reaction (${count})`}
+                        title={tooltip}
+                        className={`h-8 px-2.5 rounded-lg text-xs font-medium inline-flex items-center gap-1.5 border transition-colors whitespace-nowrap shrink-0 tabular-nums disabled:opacity-60 ${
+                          reacted
+                            ? 'bg-[#EEF5F0] dark:bg-[#1B4332]/40 border-[#1B4332]/40 dark:border-[#74C69D]/50 text-[#1B4332] dark:text-[#A7F3D0]'
+                            : 'bg-[#FAF9F6] dark:bg-[#1C1C20] border-[#E7E5E0] dark:border-[#27272A] text-[#52525B] dark:text-[#D4D4D8] hover:border-[#C9A96E] dark:hover:border-[#D4B475]'
+                        }`}
+                      >
+                        <span aria-hidden="true" className="text-sm leading-none">
+                          {preset.emoji}
+                        </span>
+                        {count > 0 && <span>{count}</span>}
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+
+              {!canReadComments ? (
                 <div className="bg-[#FAF9F6] dark:bg-[#1C1C20] border border-[#E7E5E0] dark:border-[#27272A] rounded-xl p-4 text-xs text-[#52525B] dark:text-[#A1A1AA] space-y-3">
                   <p>
                     Sign in with Google to view live guest comments and leave your own note on
@@ -1303,78 +1789,208 @@ export function LightboxModal({
                 </p>
               ) : comments.length === 0 ? (
                 <p className="text-xs text-[#71717A] dark:text-[#A1A1AA] py-4">
-                  No guest notes yet. Share the first memory on this photograph.
+                  No guest notes yet. {user ? 'Leave a quick reaction above or share the first memory below.' : 'Sign in to leave the first note.'}
                 </p>
               ) : (
                 <ul className="space-y-3">
-                  {comments.map((c) => (
-                    <li
-                      key={c.id}
-                      className="pb-3 border-b border-[#F2EFE9] dark:border-[#27272A] last:border-b-0 flex items-start justify-between gap-3"
-                    >
-                      <div className="min-w-0">
-                        <div className="flex items-center gap-2 text-xs">
-                          <span className="font-medium text-[#18181B] dark:text-[#F4F4F5]">
-                            {c.authorName}
-                          </span>
-                          <span aria-hidden="true" className="text-[#A1A1AA]">
-                            ·
-                          </span>
-                          <span className="text-[#71717A] dark:text-[#A1A1AA]">
-                            {formatTimestamp(c.createdAtMs)}
-                          </span>
-                        </div>
-                        <p className="text-sm text-[#27272A] dark:text-[#D4D4D8] mt-1 leading-relaxed break-words">
-                          {c.body}
-                        </p>
-                      </div>
-                      {isAdmin && (
-                        <button
-                          type="button"
-                          onClick={() =>
-                            void adminDeleteComment({ photoId: photo.id, commentId: c.id }).catch(
-                              (err) => {
-                                setActionError(
-                                  err instanceof Error ? err.message : 'Could not remove comment.'
+                  {comments.map((c) => {
+                    const commentBucket = reactionsByTarget.get(c.id);
+                    const activePresets = PHOTO_COMMENT_REACTIONS.filter(
+                      (p) => (commentBucket?.[p.key]?.count || 0) > 0
+                    );
+                    const pickerOpen = openReactionMenuCommentId === c.id;
+
+                    return (
+                      <li
+                        key={c.id}
+                        className="pb-3 border-b border-[#F2EFE9] dark:border-[#27272A] last:border-b-0 flex items-start justify-between gap-3"
+                      >
+                        <div className="min-w-0 flex-1">
+                          <div className="flex items-center gap-2 text-xs">
+                            <span className="font-medium text-[#18181B] dark:text-[#F4F4F5]">
+                              {c.authorName}
+                            </span>
+                            <span aria-hidden="true" className="text-[#A1A1AA]">
+                              ·
+                            </span>
+                            <span className="text-[#71717A] dark:text-[#A1A1AA]">
+                              {formatTimestamp(c.createdAtMs)}
+                            </span>
+                          </div>
+                          <p className="text-sm text-[#27272A] dark:text-[#D4D4D8] mt-1 leading-relaxed break-words">
+                            {c.body}
+                          </p>
+
+                          {(activePresets.length > 0 || user) && (
+                            <div className="mt-2 flex flex-wrap items-center gap-1.5">
+                              {activePresets.map((preset) => {
+                                const stat = commentBucket?.[preset.key];
+                                const count = stat?.count || 0;
+                                const reacted = Boolean(stat?.reactedByMe);
+                                const stateKey = `${c.id}_${preset.key}`;
+                                const busy = togglingReactionKeys.has(stateKey);
+                                const tooltip =
+                                  stat && stat.names.length > 0
+                                    ? `${preset.label} · ${stat.names.slice(0, 5).join(', ')}`
+                                    : preset.label;
+                                return (
+                                  <button
+                                    key={preset.key}
+                                    type="button"
+                                    disabled={busy}
+                                    onClick={() => void handleToggleReaction(c.id, preset.key)}
+                                    aria-pressed={reacted}
+                                    aria-label={`${preset.label} on comment (${count})`}
+                                    title={tooltip}
+                                    className={`h-6 px-2 rounded-md text-[11px] font-medium inline-flex items-center gap-1 border transition-colors whitespace-nowrap shrink-0 tabular-nums disabled:opacity-60 ${
+                                      reacted
+                                        ? 'bg-[#EEF5F0] dark:bg-[#1B4332]/40 border-[#1B4332]/40 dark:border-[#74C69D]/50 text-[#1B4332] dark:text-[#A7F3D0]'
+                                        : 'bg-[#FAF9F6] dark:bg-[#1C1C20] border-[#E7E5E0] dark:border-[#27272A] text-[#52525B] dark:text-[#D4D4D8] hover:border-[#C9A96E]'
+                                    }`}
+                                  >
+                                    <span aria-hidden="true" className="text-xs leading-none">
+                                      {preset.emoji}
+                                    </span>
+                                    <span>{count}</span>
+                                  </button>
                                 );
-                              }
-                            )
-                          }
-                          aria-label="Remove comment"
-                          className="p-1.5 text-[#71717A] hover:text-[#991B1B] dark:hover:text-[#FCA5A5] rounded transition-colors shrink-0"
-                        >
-                          <Trash2 className="w-3.5 h-3.5" />
-                        </button>
-                      )}
-                    </li>
-                  ))}
+                              })}
+
+                              {user && (
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    setOpenReactionMenuCommentId((curr) =>
+                                      curr === c.id ? null : c.id
+                                    )
+                                  }
+                                  aria-expanded={pickerOpen}
+                                  aria-label={`React to ${c.authorName}'s comment`}
+                                  className={`h-6 px-1.5 rounded-md text-[11px] font-medium inline-flex items-center gap-1 border transition-colors whitespace-nowrap shrink-0 ${
+                                    pickerOpen
+                                      ? 'bg-[#C9A96E]/15 border-[#C9A96E] text-[#785923] dark:text-[#F3E5AB]'
+                                      : 'bg-transparent border-transparent text-[#71717A] dark:text-[#A1A1AA] hover:text-[#18181B] dark:hover:text-[#F4F4F5] hover:bg-[#FAF9F6] dark:hover:bg-[#1C1C20]'
+                                  }`}
+                                >
+                                  <SmilePlus className="w-3.5 h-3.5" aria-hidden="true" />
+                                </button>
+                              )}
+                            </div>
+                          )}
+
+                          {pickerOpen && user && (
+                            <div
+                              className="mt-1.5 inline-flex flex-wrap items-center gap-1 p-1 rounded-lg bg-[#FAF9F6] dark:bg-[#1C1C20] border border-[#E7E5E0] dark:border-[#27272A]"
+                              role="group"
+                              aria-label="Choose comment reaction"
+                            >
+                              {PHOTO_COMMENT_REACTIONS.map((preset) => {
+                                const reacted = Boolean(commentBucket?.[preset.key]?.reactedByMe);
+                                const stateKey = `${c.id}_${preset.key}`;
+                                return (
+                                  <button
+                                    key={preset.key}
+                                    type="button"
+                                    disabled={togglingReactionKeys.has(stateKey)}
+                                    onClick={() => void handleToggleReaction(c.id, preset.key)}
+                                    aria-label={`${preset.label} reaction`}
+                                    title={preset.label}
+                                    className={`w-7 h-7 rounded-md flex items-center justify-center text-sm transition-colors ${
+                                      reacted
+                                        ? 'bg-[#EEF5F0] dark:bg-[#1B4332]/50'
+                                        : 'hover:bg-white dark:hover:bg-[#27272A]'
+                                    }`}
+                                  >
+                                    {preset.emoji}
+                                  </button>
+                                );
+                              })}
+                            </div>
+                          )}
+                        </div>
+                        {isAdmin && (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              void adminDeleteComment({ photoId: photo.id, commentId: c.id }).catch(
+                                (err) => {
+                                  setActionError(
+                                    err instanceof Error ? err.message : 'Could not remove comment.'
+                                  );
+                                }
+                              )
+                            }
+                            aria-label="Remove comment"
+                            className="p-1.5 text-[#71717A] hover:text-[#991B1B] dark:hover:text-[#FCA5A5] rounded transition-colors shrink-0"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
+                        )}
+                      </li>
+                    );
+                  })}
                 </ul>
               )}
             </div>
 
             {/* Comment Composer + Removal Consent Footer */}
             <div className="border-t border-[#E7E5E0] dark:border-[#27272A] bg-[#FAF9F6] dark:bg-[#0B0B0C] px-6 py-4 space-y-4">
-              {user && !isPreviewOnly && (
-                <form onSubmit={handleCommentSubmit} className="flex items-center gap-2">
-                  <input
-                    type="text"
-                    value={commentBody}
-                    onChange={(e) => setCommentBody(e.target.value.slice(0, FIELD_LIMITS.COMMENT_MAX))}
-                    placeholder="Add a guestbook note..."
-                    aria-label="Add a guestbook note"
-                    className="flex-1 min-w-0 h-10 rounded-lg border border-[#E7E5E0] dark:border-[#27272A] bg-white dark:bg-[#141416] px-3 text-sm text-[#18181B] dark:text-[#F4F4F5] placeholder:text-[#71717A] focus:outline-none focus:border-[#1B4332] dark:focus:border-[#74C69D]"
-                  />
+              {user && !isPreviewOnly ? (
+                <div className="space-y-2">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[11px] text-[#71717A] dark:text-[#A1A1AA] whitespace-nowrap">
+                      Quick emoji:
+                    </span>
+                    <div className="flex items-center gap-1 overflow-x-auto" role="group" aria-label="Insert emoji into note">
+                      {PHOTO_COMMENT_REACTIONS.map((preset) => (
+                        <button
+                          key={preset.key}
+                          type="button"
+                          onClick={() => handleInsertEmojiIntoNote(preset.emoji)}
+                          aria-label={`Insert ${preset.label} (${preset.emoji})`}
+                          title={`Add ${preset.emoji} to note`}
+                          className="w-7 h-7 rounded-md bg-white dark:bg-[#141416] border border-[#E7E5E0] dark:border-[#27272A] hover:border-[#C9A96E] dark:hover:border-[#D4B475] flex items-center justify-center text-sm transition-colors shrink-0"
+                        >
+                          {preset.emoji}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                  <form onSubmit={handleCommentSubmit} className="flex items-center gap-2">
+                    <input
+                      ref={commentInputRef}
+                      type="text"
+                      value={commentBody}
+                      onChange={(e) => setCommentBody(e.target.value.slice(0, FIELD_LIMITS.COMMENT_MAX))}
+                      placeholder="Add a guestbook note..."
+                      aria-label="Add a guestbook note"
+                      className="flex-1 min-w-0 h-10 rounded-lg border border-[#E7E5E0] dark:border-[#27272A] bg-white dark:bg-[#141416] px-3 text-sm text-[#18181B] dark:text-[#F4F4F5] placeholder:text-[#71717A] focus:outline-none focus:border-[#1B4332] dark:focus:border-[#74C69D]"
+                    />
+                    <button
+                      type="submit"
+                      disabled={!commentBody.trim() || postingComment}
+                      aria-label="Post note"
+                      className="h-10 px-4 bg-[#1B4332] dark:bg-[#2D6A4F] text-white text-xs font-medium rounded-lg hover:bg-[#143326] dark:hover:bg-[#245740] disabled:opacity-50 transition-colors inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
+                    >
+                      <Send className="w-3.5 h-3.5" aria-hidden="true" />
+                      Post
+                    </button>
+                  </form>
+                </div>
+              ) : !user && canReadComments && !isPreviewOnly ? (
+                <div className="flex items-center justify-between gap-3">
+                  <span className="text-xs text-[#52525B] dark:text-[#A1A1AA]">
+                    Sign in to add your guestbook note
+                  </span>
                   <button
-                    type="submit"
-                    disabled={!commentBody.trim() || postingComment}
-                    aria-label="Post note"
-                    className="h-10 px-4 bg-[#1B4332] dark:bg-[#2D6A4F] text-white text-xs font-medium rounded-lg hover:bg-[#143326] dark:hover:bg-[#245740] disabled:opacity-50 transition-colors inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
+                    type="button"
+                    onClick={onRequireSignIn}
+                    className="h-9 px-3.5 bg-[#1B4332] dark:bg-[#2D6A4F] text-white text-xs font-medium rounded-lg hover:bg-[#143326] dark:hover:bg-[#245740] transition-colors whitespace-nowrap shrink-0"
                   >
-                    <Send className="w-3.5 h-3.5" aria-hidden="true" />
-                    Post
+                    Sign In
                   </button>
-                </form>
-              )}
+                </div>
+              ) : null}
 
               {/* Admin Consent & Removal Policy Block */}
               {!isPreviewOnly && (

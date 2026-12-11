@@ -50,7 +50,11 @@
           "minLength": 0,
           "maxLength": 64,
           "pattern": "^$|^[a-f0-9]{64}$",
-          "description": "SHA-256 hex digest of the wedding passcode."
+          "description": "Legacy SHA-256 hex digest of the wedding passcode (kept empty when server-side verification is active)."
+        },
+        "publicReadEnabled": {
+          "type": "boolean",
+          "description": "Whether unauthenticated guests and reception TVs can browse gallery photos, wishes, and music in read-only mode."
         },
         "activeTrackId": {
           "type": "string",
@@ -246,6 +250,21 @@
           "maxLength": 16,
           "description": "Whether this item is a photograph or a video clip."
         },
+        "filterId": {
+          "type": "string",
+          "enum": [
+            "original",
+            "vintage",
+            "sepia",
+            "vintage_warm",
+            "golden_hour",
+            "grayscale",
+            "soft_matte",
+            "vibrant"
+          ],
+          "maxLength": 24,
+          "description": "Color grading or vintage filter effect applied to the photograph."
+        },
         "durationSeconds": {
           "type": "number",
           "description": "Optional duration in seconds for uploaded video clips."
@@ -382,6 +401,52 @@
         }
       },
       "required": ["photoId", "authorUid", "authorName", "authorAvatar", "body", "createdAt"]
+    },
+    "PhotoReaction": {
+      "title": "PhotoReaction",
+      "description": "Quick emoji reaction (cheers, clap, happy tears, love, sparkle, party) on a wedding moment or guest comment.",
+      "type": "object",
+      "properties": {
+        "photoId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Parent photo document ID."
+        },
+        "commentId": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 128,
+          "pattern": "^$|^[a-zA-Z0-9_\\-]+$",
+          "description": "Optional target comment document ID, or empty string for a photo-level reaction."
+        },
+        "emojiKey": {
+          "type": "string",
+          "enum": ["cheers", "clap", "tears", "heart", "sparkle", "party"],
+          "maxLength": 16,
+          "description": "Curated wedding emoji reaction key."
+        },
+        "userUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Firebase Auth UID of the reacting guest."
+        },
+        "userName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80,
+          "description": "Display name of the reacting guest."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of reaction creation."
+        }
+      },
+      "required": ["photoId", "commentId", "emojiKey", "userUid", "userName", "createdAt"]
     },
     "Favorite": {
       "title": "Favorite",
@@ -622,6 +687,10 @@
     "/photos/{photoId}/comments/{commentId}": {
       "schema": { "$ref": "#/entities/Comment" },
       "description": "Real-time guest comments on a photograph or video."
+    },
+    "/photos/{photoId}/reactions/{reactionId}": {
+      "schema": { "$ref": "#/entities/PhotoReaction" },
+      "description": "Real-time quick emoji reactions on wedding moments and guest comments."
     },
     "/favorites/{favoriteId}": {
       "schema": { "$ref": "#/entities/Favorite" },

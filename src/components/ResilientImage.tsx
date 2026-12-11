@@ -8,6 +8,7 @@ interface ResilientImageProps {
   fallbackTitle?: string;
   width?: number;
   height?: number;
+  eager?: boolean;
 }
 
 export function ResilientImage({
@@ -17,6 +18,7 @@ export function ResilientImage({
   fallbackTitle,
   width,
   height,
+  eager = false,
 }: ResilientImageProps) {
   const [failed, setFailed] = useState(false);
 
@@ -48,7 +50,8 @@ export function ResilientImage({
       referrerPolicy="no-referrer"
       onError={() => setFailed(true)}
       className={className}
-      loading="lazy"
+      loading={eager ? 'eager' : 'lazy'}
+      decoding="async"
     />
   );
 }

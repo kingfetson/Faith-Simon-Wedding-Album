@@ -18,11 +18,15 @@ import {
   ZoomIn,
 } from 'lucide-react';
 import {
+  type CaptionAssistantTone,
   formatFriendlyError,
+  isHeicImageFile,
+  normalizePhotoFileForBrowser,
   sha256Hex,
   suggestPhotoCaption,
   uploadPhotoToAlbum,
   uploadVideoToAlbum,
+  verifyServerPasscode,
 } from '../services/albumService';
 import {
   CHAPTER_LABEL_MAP,
@@ -55,12 +59,14 @@ interface UploadModalProps {
   open: boolean;
   user: User | null;
   initialMode?: 'photo' | 'video';
+  initialFilter?: PhotoFilterId;
   albumTitle?: string;
   albumSubtitle?: string;
   passcodeRequired: boolean;
   passcodeSha256: string;
   passcodeUnlocked: boolean;
-  onUnlockPasscode: () => void;
+  serverPasscodeConfigured?: boolean;
+  onUnlockPasscode: (token?: string) => void;
   onClose: () => void;
   onUploaded: (photoId: string) => void;
 }
@@ -78,6 +84,8 @@ interface QueuedPhoto {
   upscaleQuality: boolean;
   stageLabel?: string;
   caption: string;
+  suggestedCaptions?: string[];
+  aiTone?: CaptionAssistantTone;
   tagsText: string;
   aiHint?: string;
   chapter: WeddingChapter;
@@ -162,11 +170,13 @@ export function UploadModal({
   open,
   user,
   initialMode = 'photo',
+  initialFilter = 'original',
   albumTitle,
   albumSubtitle,
   passcodeRequired,
   passcodeSha256,
   passcodeUnlocked,
+  serverPasscodeConfigured = false,
   onUnlockPasscode,
   onClose,
   onUploaded,
@@ -182,6 +192,9 @@ export function UploadModal({
   const [submitting, setSubmitting] = useState(false);
   const [batchProgress, setBatchProgress] = useState<{ done: number; total: number } | null>(null);
   const [suggestingIds, setSuggestingIds] = useState<Record<string, boolean>>({});
+  const [autoCaptionEnabled, setAutoCaptionEnabled] = useState(true);
+  const [captionTone, setCaptionTone] = useState<CaptionAssistantTone>('witty');
+  const [batchCaptioning, setBatchCaptioning] = useState(false);
   const [error, setError] = useState('');
   const [dragActive, setDragActive] = useState(false);
   const [isPanning, setIsPanning] = useState(false);
@@ -193,6 +206,7 @@ export function UploadModal({
   const studioCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const coverVideoRef = useRef<HTMLVideoElement | null>(null);
   const queueRef = useRef<QueuedItem[]>([]);
+  const autoCaptionSessionRef = useRef(0);
   const bitmapCacheRef = useRef<Record<string, DecodedImageSource>>({});
   const orientedCacheRef = useRef<
     Record<string, { rotation: PhotoRotationDeg; source: DecodedImageSource | HTMLCanvasElement }>
@@ -218,8 +232,10 @@ export function UploadModal({
   useEffect(() => {
     if (open) {
       setUploadMode(initialMode);
+      setDefaultFilter(initialFilter);
+      setDefaultFilterIntensity(1);
     }
-  }, [open, initialMode]);
+  }, [open, initialMode, initialFilter]);
 
   useEffect(() => {
     if (!open) return;
@@ -377,18 +393,27 @@ export function UploadModal({
   const isLocked = passcodeRequired && !passcodeUnlocked;
 
   const handleAddFiles = async (files: FileList | File[]) => {
+    if (submitting) return;
     const incoming = Array.from(files);
     setError('');
 
     if (uploadMode === 'photo') {
       const valid = incoming.filter(
         (f) =>
-          ['image/jpeg', 'image/jpg', 'image/png', 'image/webp'].includes(
-            (f.type || '').toLowerCase()
-          ) || /\.(jpe?g|png|webp)$/i.test(f.name)
+          [
+            'image/jpeg',
+            'image/jpg',
+            'image/png',
+            'image/webp',
+            'image/heic',
+            'image/heif',
+            'image/heic-sequence',
+            'image/heif-sequence',
+          ].includes((f.type || '').toLowerCase()) ||
+          /\.(jpe?g|png|webp|heic|heif)$/i.test(f.name)
       );
       if (valid.length === 0) {
-        setError('Please choose JPEG, PNG, or WebP photographs.');
+        setError('Please choose JPEG, PNG, WebP, or iPhone HEIC photographs.');
         return;
       }
 
@@ -400,8 +425,21 @@ export function UploadModal({
       }
 
       const nextItems: QueuedPhoto[] = [];
+      let heicErrors = 0;
       for (let idx = 0; idx < sliced.length; idx += 1) {
-        const file = sliced[idx];
+        let file = sliced[idx];
+        if (isHeicImageFile(file)) {
+          if (!user) {
+            heicErrors += 1;
+            continue;
+          }
+          try {
+            file = await normalizePhotoFileForBrowser(file, user);
+          } catch {
+            heicErrors += 1;
+            continue;
+          }
+        }
         const originalUrl = URL.createObjectURL(file);
         const filtered =
           defaultFilter === 'original'
@@ -430,9 +468,18 @@ export function UploadModal({
         });
       }
 
+      if (heicErrors > 0) {
+        setError(
+          `${heicErrors} HEIC photograph(s) could not be converted. Other selected images were queued.`
+        );
+      }
+
       setQueue((prev) => [...prev, ...nextItems]);
       if (nextItems.length > 0) {
         setActivePhotoEditorId((curr) => curr || nextItems[0].id);
+        if (autoCaptionEnabled && user) {
+          void runAutoCaptionBatch(nextItems, captionTone, false);
+        }
       }
       return;
     }
@@ -737,8 +784,45 @@ export function UploadModal({
     );
   };
 
-  const handleSuggestCaption = async (item: QueuedPhoto) => {
+  const applySuggestionToQueuedPhoto = (
+    itemId: string,
+    suggestion: Awaited<ReturnType<typeof suggestPhotoCaption>>,
+    overwriteTypedCaption: boolean
+  ) => {
+    setQueue((prev) =>
+      prev.map((q) => {
+        if (q.kind !== 'photo' || q.id !== itemId || q.status !== 'ready') return q;
+        const shouldSetCaption = overwriteTypedCaption || !q.caption.trim();
+        const shouldFillTags = !q.tagsText.trim() && suggestion.tags.length > 0;
+        const chapterLabel = CHAPTER_LABEL_MAP[suggestion.chapter];
+        const toneLabel =
+          suggestion.tone === 'romantic'
+            ? 'Romantic'
+            : suggestion.tone === 'candid'
+              ? 'Candid'
+              : 'Witty';
+        return {
+          ...q,
+          ...(shouldSetCaption ? { caption: suggestion.caption } : {}),
+          suggestedCaptions: suggestion.captions,
+          aiTone: suggestion.tone,
+          chapter: suggestion.chapter,
+          ...(shouldFillTags ? { tagsText: suggestion.tags.join(', ') } : {}),
+          aiHint: `${toneLabel} AI · ${suggestion.captions.length} ideas · Matched “${chapterLabel}”${
+            shouldFillTags ? ` & ${suggestion.tags.length} scene keywords` : ''
+          }`,
+        };
+      })
+    );
+  };
+
+  const handleSuggestCaption = async (
+    item: QueuedPhoto,
+    toneOverride?: CaptionAssistantTone
+  ) => {
     if (!user || submitting || item.status === 'done' || suggestingIds[item.id]) return;
+    const sessionId = autoCaptionSessionRef.current;
+    const targetTone = toneOverride || captionTone;
     setSuggestingIds((prev) => ({ ...prev, [item.id]: true }));
     updateQueueItem(item.id, { errorMsg: undefined, aiHint: undefined });
     setError('');
@@ -752,28 +836,84 @@ export function UploadModal({
         chapter: item.chapter,
         albumTitle,
         albumSubtitle,
+        tone: targetTone,
       });
-      const shouldFillTags = !item.tagsText.trim() && suggestion.tags.length > 0;
-      const chapterLabel = CHAPTER_LABEL_MAP[suggestion.chapter];
-      updateQueueItem(item.id, {
-        caption: suggestion.caption,
-        chapter: suggestion.chapter,
-        ...(shouldFillTags ? { tagsText: suggestion.tags.join(', ') } : {}),
-        aiHint: `AI matched “${chapterLabel}”${
-          shouldFillTags ? ` & added ${suggestion.tags.length} scene keywords` : ''
-        }`,
-      });
+      if (autoCaptionSessionRef.current !== sessionId) return;
+      applySuggestionToQueuedPhoto(item.id, suggestion, true);
     } catch (err) {
+      if (autoCaptionSessionRef.current !== sessionId) return;
       updateQueueItem(item.id, {
         errorMsg:
-          err instanceof Error ? err.message : 'Unable to suggest details right now.',
+          err instanceof Error ? err.message : 'Unable to suggest captions right now.',
       });
     } finally {
-      setSuggestingIds((prev) => ({ ...prev, [item.id]: false }));
+      if (autoCaptionSessionRef.current === sessionId) {
+        setSuggestingIds((prev) => ({ ...prev, [item.id]: false }));
+      }
+    }
+  };
+
+  const runAutoCaptionBatch = async (
+    targets: QueuedPhoto[],
+    targetTone: CaptionAssistantTone,
+    overwriteExisting: boolean
+  ) => {
+    if (!user || targets.length === 0) return;
+    const sessionId = autoCaptionSessionRef.current;
+    setBatchCaptioning(true);
+
+    let nextIdx = 0;
+    const concurrency = Math.min(2, targets.length);
+    await Promise.all(
+      Array.from({ length: concurrency }, async () => {
+        while (nextIdx < targets.length) {
+          if (autoCaptionSessionRef.current !== sessionId) return;
+          const item = targets[nextIdx];
+          nextIdx += 1;
+
+          const latest = queueRef.current.find(
+            (q): q is QueuedPhoto => q.kind === 'photo' && q.id === item.id
+          );
+          if (!latest || latest.status !== 'ready') continue;
+          if (!overwriteExisting && latest.caption.trim()) continue;
+
+          setSuggestingIds((prev) => ({ ...prev, [item.id]: true }));
+          try {
+            const suggestion = await suggestPhotoCaption({
+              user,
+              file: latest.file,
+              filterId: latest.filterId,
+              filterIntensity: latest.filterIntensity,
+              crop: latest.crop,
+              chapter: latest.chapter,
+              albumTitle,
+              albumSubtitle,
+              tone: targetTone,
+            });
+            if (autoCaptionSessionRef.current !== sessionId) return;
+            applySuggestionToQueuedPhoto(item.id, suggestion, overwriteExisting);
+          } catch (err) {
+            if (autoCaptionSessionRef.current !== sessionId) return;
+            updateQueueItem(item.id, {
+              errorMsg:
+                err instanceof Error ? err.message : 'Unable to auto-caption this photo.',
+            });
+          } finally {
+            if (autoCaptionSessionRef.current === sessionId) {
+              setSuggestingIds((prev) => ({ ...prev, [item.id]: false }));
+            }
+          }
+        }
+      })
+    );
+
+    if (autoCaptionSessionRef.current === sessionId) {
+      setBatchCaptioning(false);
     }
   };
 
   const resetAndClose = () => {
+    autoCaptionSessionRef.current += 1;
     Object.values(bitmapCacheRef.current).forEach((bmp) => closeDecodedSource(bmp));
     bitmapCacheRef.current = {};
     orientedCacheRef.current = {};
@@ -782,6 +922,7 @@ export function UploadModal({
     });
     setQueue([]);
     setBatchProgress(null);
+    setBatchCaptioning(false);
     setActivePhotoEditorId(null);
     setActiveVideoEditorId(null);
     setSuggestingIds({});
@@ -801,13 +942,29 @@ export function UploadModal({
     setCheckingPasscode(true);
     setPasscodeError('');
     try {
-      const hash = await sha256Hex(passcodeInput);
-      if (hash && hash === passcodeSha256) {
+      if (user && serverPasscodeConfigured) {
+        const token = await verifyServerPasscode({
+          user,
+          passcode: passcodeInput,
+        });
         setPasscodeInput('');
-        onUnlockPasscode();
+        onUnlockPasscode(token);
       } else {
-        setPasscodeError('Incorrect reception passcode. Check your table card and try again.');
+        const hash = await sha256Hex(passcodeInput);
+        if (hash && hash === passcodeSha256) {
+          setPasscodeInput('');
+          onUnlockPasscode();
+        } else {
+          setPasscodeError('Incorrect reception passcode. Check your table card and try again.');
+        }
       }
+    } catch (err) {
+      setPasscodeError(
+        formatFriendlyError(
+          err,
+          'Incorrect reception passcode. Check your table card and try again.'
+        )
+      );
     } finally {
       setCheckingPasscode(false);
     }
@@ -942,7 +1099,7 @@ export function UploadModal({
               Share Captured Moments
             </h2>
             <p className="text-xs text-[#52525B] dark:text-[#A1A1AA] mt-0.5">
-              Style moments with Instagram-inspired Grayscale, Sepia, Vintage Warm &amp; Vibrant filters, or share wedding videos
+              Style moments with Vintage, Sepia, Golden Hour &amp; Grayscale filters, or share wedding videos
             </p>
           </div>
           <button
@@ -1085,7 +1242,7 @@ export function UploadModal({
               </p>
               <p className="text-xs text-[#52525B] dark:text-[#A1A1AA] mt-1">
                 {uploadMode === 'photo'
-                  ? `JPEG, PNG, or WebP · Up to ${MAX_PHOTO_BATCH} photos with Grayscale, Sepia, Vintage Warm & Vibrant filters`
+                  ? `JPEG, PNG, WebP, or iPhone HEIC · Up to ${MAX_PHOTO_BATCH} photos with Darkroom filters`
                   : `MP4, WebM, or MOV · Up to ${MAX_VIDEO_BATCH} clips (large HD videos supported)`}
               </p>
               <input
@@ -1094,7 +1251,7 @@ export function UploadModal({
                 multiple
                 accept={
                   uploadMode === 'photo'
-                    ? 'image/jpeg,image/png,image/webp'
+                    ? 'image/jpeg,image/png,image/webp,image/heic,image/heif,.heic,.heif'
                     : 'video/mp4,video/webm,video/quicktime,.mp4,.m4v,.webm,.mov'
                 }
                 onChange={(e) => {
@@ -1104,6 +1261,104 @@ export function UploadModal({
                 className="hidden"
               />
             </div>
+
+            {/* AI Auto-Caption Assistant Toolbar (Photo Mode) */}
+            {uploadMode === 'photo' && (
+              <div className="bg-[#FAF9F6] dark:bg-[#0B0B0C] border border-[#E7E5E0] dark:border-[#27272A] rounded-xl px-4 py-3 flex flex-wrap items-center justify-between gap-3">
+                <div className="flex flex-wrap items-center gap-3 min-w-0">
+                  <span className="text-xs font-semibold text-[#18181B] dark:text-[#F4F4F5] inline-flex items-center gap-1.5 whitespace-nowrap">
+                    <Sparkles
+                      className="w-3.5 h-3.5 text-[#1B4332] dark:text-[#74C69D]"
+                      aria-hidden="true"
+                    />
+                    AI Auto-Caption Assistant
+                  </span>
+
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-checked={autoCaptionEnabled}
+                    disabled={submitting}
+                    onClick={() => setAutoCaptionEnabled((prev) => !prev)}
+                    className={`px-2.5 py-1 text-[11px] font-medium rounded-md border transition-colors whitespace-nowrap ${
+                      autoCaptionEnabled
+                        ? 'bg-[#EEF5F0] dark:bg-[#1B4332]/30 border-[#B7D7C4] dark:border-[#2D6A4F] text-[#1B4332] dark:text-[#74C69D]'
+                        : 'bg-white dark:bg-[#141416] border-[#E7E5E0] dark:border-[#27272A] text-[#52525B] dark:text-[#A1A1AA]'
+                    }`}
+                  >
+                    {autoCaptionEnabled ? 'Auto-Caption On Upload: On' : 'Auto-Caption On Upload: Off'}
+                  </button>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2 shrink-0">
+                  <div
+                    className="inline-flex items-center gap-1 bg-[#F2EFE9] dark:bg-[#1C1C20] p-0.5 rounded-lg"
+                    role="radiogroup"
+                    aria-label="Caption tone"
+                  >
+                    {(
+                      [
+                        { id: 'witty', label: 'Witty' },
+                        { id: 'romantic', label: 'Romantic' },
+                        { id: 'candid', label: 'Candid' },
+                      ] as const
+                    ).map((opt) => (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        role="radio"
+                        aria-checked={captionTone === opt.id}
+                        disabled={submitting}
+                        onClick={() => setCaptionTone(opt.id)}
+                        className={`px-2.5 py-1 text-[11px] font-medium rounded-md transition-colors whitespace-nowrap ${
+                          captionTone === opt.id
+                            ? 'bg-white dark:bg-[#141416] text-[#18181B] dark:text-[#F4F4F5] shadow-xs'
+                            : 'text-[#52525B] dark:text-[#A1A1AA] hover:text-[#18181B] dark:hover:text-[#F4F4F5]'
+                        }`}
+                      >
+                        {opt.label}
+                      </button>
+                    ))}
+                  </div>
+
+                  {visibleQueue.some((i) => i.kind === 'photo' && i.status !== 'done') && (
+                    <button
+                      type="button"
+                      disabled={!user || submitting || batchCaptioning}
+                      onClick={() => {
+                        const readyPhotos = visibleQueue.filter(
+                          (i): i is QueuedPhoto => i.kind === 'photo' && i.status !== 'done'
+                        );
+                        const emptyPhotos = readyPhotos.filter((p) => !p.caption.trim());
+                        const targets = emptyPhotos.length > 0 ? emptyPhotos : readyPhotos;
+                        void runAutoCaptionBatch(targets, captionTone, emptyPhotos.length === 0);
+                      }}
+                      className="h-8 px-3 rounded-lg bg-[#1B4332] dark:bg-[#2D6A4F] text-white text-[11px] font-medium hover:bg-[#143326] dark:hover:bg-[#245740] disabled:opacity-50 inline-flex items-center gap-1.5 whitespace-nowrap transition-colors"
+                    >
+                      <Sparkles className="w-3 h-3" aria-hidden="true" />
+                      {batchCaptioning
+                        ? 'Writing Captions...'
+                        : visibleQueue.some(
+                              (i) => i.kind === 'photo' && i.status !== 'done' && !i.caption.trim()
+                            )
+                          ? `Auto-Caption Empty (${
+                              visibleQueue.filter(
+                                (i) =>
+                                  i.kind === 'photo' && i.status !== 'done' && !i.caption.trim()
+                              ).length
+                            })`
+                          : `Refresh ${
+                              captionTone === 'romantic'
+                                ? 'Romantic'
+                                : captionTone === 'candid'
+                                  ? 'Candid'
+                                  : 'Witty'
+                            } Ideas`}
+                    </button>
+                  )}
+                </div>
+              </div>
+            )}
 
             {/* Canvas Photo Crop & Filter Studio for Active Photo */}
             {uploadMode === 'photo' && activePhotoItem && (
@@ -1788,14 +2043,64 @@ export function UploadModal({
                                 item.status === 'done' ||
                                 Boolean(suggestingIds[item.id])
                               }
-                              title="Analyze photo with AI to suggest caption, chapter, and scene keywords"
+                              title="Analyze photo with AI to suggest 3 witty wedding captions, chapter, and scene keywords"
                               className="h-9 px-3 text-xs font-medium rounded-lg border border-[#E7E5E0] dark:border-[#27272A] bg-white dark:bg-[#141416] text-[#1B4332] dark:text-[#74C69D] hover:border-[#1B4332] dark:hover:border-[#74C69D] disabled:opacity-50 disabled:cursor-not-allowed inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 transition-colors"
                             >
                               <Sparkles className="w-3.5 h-3.5" aria-hidden="true" />
-                              {suggestingIds[item.id] ? 'Analyzing...' : 'Suggest Details'}
+                              {suggestingIds[item.id]
+                                ? 'Analyzing...'
+                                : item.suggestedCaptions?.length
+                                  ? 'New Ideas'
+                                  : captionTone === 'romantic'
+                                    ? 'Romantic Caption'
+                                    : captionTone === 'candid'
+                                      ? 'Candid Caption'
+                                      : 'Witty Caption'}
                             </button>
                           )}
                         </div>
+                        {item.kind === 'photo' &&
+                          item.suggestedCaptions &&
+                          item.suggestedCaptions.length > 0 && (
+                            <div
+                              className="space-y-1.5 pt-0.5"
+                              role="group"
+                              aria-label="AI caption suggestions"
+                            >
+                              <span className="block text-[11px] font-medium text-[#52525B] dark:text-[#A1A1AA]">
+                                Pick a{' '}
+                                {item.aiTone === 'romantic'
+                                  ? 'romantic'
+                                  : item.aiTone === 'candid'
+                                    ? 'candid'
+                                    : 'witty'}{' '}
+                                caption idea or edit above:
+                              </span>
+                              <div className="flex flex-col gap-1.5">
+                                {item.suggestedCaptions.map((idea, ideaIdx) => {
+                                  const isPicked = item.caption.trim() === idea.trim();
+                                  return (
+                                    <button
+                                      key={`${item.id}-idea-${ideaIdx}`}
+                                      type="button"
+                                      disabled={submitting || item.status === 'done'}
+                                      onClick={() => updateQueueItem(item.id, { caption: idea })}
+                                      className={`w-full text-left px-2.5 py-1.5 rounded-lg border text-[11px] leading-snug transition-colors ${
+                                        isPicked
+                                          ? 'bg-[#EEF5F0] dark:bg-[#1B4332]/30 border-[#1B4332] dark:border-[#74C69D] text-[#18181B] dark:text-[#F4F4F5] font-medium'
+                                          : 'bg-white dark:bg-[#141416] border-[#E7E5E0] dark:border-[#27272A] text-[#52525B] dark:text-[#D4D4D8] hover:border-[#1B4332]/60 dark:hover:border-[#74C69D]/60'
+                                      }`}
+                                    >
+                                      <span className="text-[#1B4332] dark:text-[#74C69D] font-semibold mr-1.5 tabular-nums">
+                                        {ideaIdx + 1}.
+                                      </span>
+                                      {idea}
+                                    </button>
+                                  );
+                                })}
+                              </div>
+                            </div>
+                          )}
                         <input
                           type="text"
                           value={item.tagsText}

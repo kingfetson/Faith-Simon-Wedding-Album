@@ -21,6 +21,7 @@ interface GuestbookPrintModalProps {
   photos: PhotoRecord[];
   wishes?: GuestbookWishRecord[];
   isSignedIn: boolean;
+  publicReadEnabled?: boolean;
   onClose: () => void;
 }
 
@@ -30,6 +31,7 @@ export function GuestbookPrintModal({
   photos,
   wishes = [],
   isSignedIn,
+  publicReadEnabled = false,
   onClose,
 }: GuestbookPrintModalProps) {
   const [commentsByPhoto, setCommentsByPhoto] = useState<Record<string, CommentRecord[]>>({});
@@ -45,8 +47,10 @@ export function GuestbookPrintModal({
     return () => window.removeEventListener('keydown', onKey);
   }, [open, onClose]);
 
+  const canReadComments = isSignedIn || Boolean(publicReadEnabled);
+
   useEffect(() => {
-    if (!open || !isSignedIn) {
+    if (!open || !canReadComments) {
       setCommentsByPhoto({});
       return;
     }
@@ -56,17 +60,20 @@ export function GuestbookPrintModal({
     if (liveOnly.length === 0) return;
 
     setLoading(true);
-    Promise.all(
+    Promise.allSettled(
       liveOnly.map(async (p) => {
         const list = await fetchCommentsForPhoto(p.id);
         return [p.id, list] as const;
       })
     )
-      .then((entries) => {
+      .then((results) => {
         if (cancelled) return;
         const next: Record<string, CommentRecord[]> = {};
-        entries.forEach(([id, list]) => {
-          next[id] = list;
+        results.forEach((result) => {
+          if (result.status === 'fulfilled') {
+            const [id, list] = result.value;
+            next[id] = list;
+          }
         });
         setCommentsByPhoto(next);
       })
@@ -77,7 +84,7 @@ export function GuestbookPrintModal({
     return () => {
       cancelled = true;
     };
-  }, [open, isSignedIn, photos]);
+  }, [open, canReadComments, photos]);
 
   if (!open) return null;
 
@@ -270,7 +277,7 @@ export function GuestbookPrintModal({
                         </ul>
                       ) : (
                         <p className="text-xs text-[#71717A] dark:text-[#A1A1AA] print:text-[#71717A] border-t border-[#E7E5E0] dark:border-[#27272A] print:border-[#E7E5E0] pt-3">
-                          {photo.commentCount > 0 && !isSignedIn
+                          {photo.commentCount > 0 && !canReadComments
                             ? 'Sign in to include guestbook notes in print.'
                             : 'No guestbook notes on this photograph yet.'}
                         </p>

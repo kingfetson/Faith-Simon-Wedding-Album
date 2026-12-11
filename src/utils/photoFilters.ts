@@ -1,17 +1,19 @@
 export type PhotoFilterId =
   | 'original'
-  | 'grayscale'
+  | 'vintage'
   | 'sepia'
   | 'vintage_warm'
-  | 'vibrant'
   | 'golden_hour'
-  | 'soft_matte';
+  | 'grayscale'
+  | 'soft_matte'
+  | 'vibrant';
 
 export interface PhotoFilterPreset {
   id: PhotoFilterId;
   label: string;
   cssFilter: string;
   previewClass: string;
+  vignetteClass: string;
   vignetteAlpha: number;
   matteLift: number;
 }
@@ -22,68 +24,113 @@ export const PHOTO_FILTER_PRESETS: PhotoFilterPreset[] = [
     label: 'Original',
     cssFilter: 'none',
     previewClass: '',
+    vignetteClass: '',
     vignetteAlpha: 0,
+    matteLift: 0,
+  },
+  {
+    id: 'vintage',
+    label: 'Vintage',
+    cssFilter: 'sepia(46%) contrast(90%) brightness(105%) saturate(82%) hue-rotate(-6deg)',
+    previewClass: 'photo-filter-vintage',
+    vignetteClass: 'photo-vignette-medium',
+    vignetteAlpha: 0.24,
+    matteLift: 16,
+  },
+  {
+    id: 'sepia',
+    label: 'Sepia',
+    cssFilter: 'sepia(92%) contrast(106%) brightness(101%) saturate(95%)',
+    previewClass: 'photo-filter-sepia',
+    vignetteClass: 'photo-vignette-medium',
+    vignetteAlpha: 0.2,
+    matteLift: 8,
+  },
+  {
+    id: 'vintage_warm',
+    label: 'Vintage Warm',
+    cssFilter: 'sepia(36%) saturate(122%) contrast(95%) brightness(104%)',
+    previewClass: 'photo-filter-vintage-warm',
+    vignetteClass: 'photo-vignette-medium',
+    vignetteAlpha: 0.2,
+    matteLift: 12,
+  },
+  {
+    id: 'golden_hour',
+    label: 'Golden Hour',
+    cssFilter: 'sepia(18%) saturate(132%) contrast(106%) brightness(104%)',
+    previewClass: 'photo-filter-golden-hour',
+    vignetteClass: 'photo-vignette-soft',
+    vignetteAlpha: 0.1,
     matteLift: 0,
   },
   {
     id: 'grayscale',
     label: 'Grayscale',
     cssFilter: 'grayscale(100%) contrast(116%) brightness(102%)',
-    previewClass: 'grayscale contrast-125 brightness-105',
+    previewClass: 'photo-filter-grayscale',
+    vignetteClass: 'photo-vignette-soft',
     vignetteAlpha: 0.14,
-    matteLift: 0,
-  },
-  {
-    id: 'sepia',
-    label: 'Sepia',
-    cssFilter: 'sepia(86%) contrast(106%) brightness(101%)',
-    previewClass: 'sepia contrast-105',
-    vignetteAlpha: 0.18,
-    matteLift: 6,
-  },
-  {
-    id: 'vintage_warm',
-    label: 'Vintage Warm',
-    cssFilter: 'sepia(36%) saturate(122%) contrast(95%) brightness(104%)',
-    previewClass: 'sepia-[0.38] saturate-125 contrast-95 brightness-105',
-    vignetteAlpha: 0.2,
-    matteLift: 12,
-  },
-  {
-    id: 'vibrant',
-    label: 'Vibrant',
-    cssFilter: 'saturate(152%) contrast(110%) brightness(103%)',
-    previewClass: 'saturate-150 contrast-110 brightness-105',
-    vignetteAlpha: 0.04,
-    matteLift: 0,
-  },
-  {
-    id: 'golden_hour',
-    label: 'Golden Hour',
-    cssFilter: 'sepia(18%) saturate(132%) contrast(106%) brightness(104%)',
-    previewClass: 'sepia-[0.18] saturate-130 contrast-105 brightness-105',
-    vignetteAlpha: 0.1,
     matteLift: 0,
   },
   {
     id: 'soft_matte',
     label: 'Soft Matte',
     cssFilter: 'contrast(88%) brightness(106%) saturate(90%)',
-    previewClass: 'contrast-90 brightness-105 saturate-90',
+    previewClass: 'photo-filter-soft-matte',
+    vignetteClass: 'photo-vignette-soft',
     vignetteAlpha: 0.08,
     matteLift: 16,
+  },
+  {
+    id: 'vibrant',
+    label: 'Vibrant',
+    cssFilter: 'saturate(152%) contrast(110%) brightness(103%)',
+    previewClass: 'photo-filter-vibrant',
+    vignetteClass: '',
+    vignetteAlpha: 0.04,
+    matteLift: 0,
   },
 ];
 
 export const PHOTO_FILTER_MAP: Record<PhotoFilterId, PhotoFilterPreset> = {
   original: PHOTO_FILTER_PRESETS[0],
-  grayscale: PHOTO_FILTER_PRESETS[1],
+  vintage: PHOTO_FILTER_PRESETS[1],
   sepia: PHOTO_FILTER_PRESETS[2],
   vintage_warm: PHOTO_FILTER_PRESETS[3],
-  vibrant: PHOTO_FILTER_PRESETS[4],
-  golden_hour: PHOTO_FILTER_PRESETS[5],
+  golden_hour: PHOTO_FILTER_PRESETS[4],
+  grayscale: PHOTO_FILTER_PRESETS[5],
   soft_matte: PHOTO_FILTER_PRESETS[6],
+  vibrant: PHOTO_FILTER_PRESETS[7],
 };
+
+export function getFilterOpacityClass(intensity: number): string {
+  const pct = Math.round(Math.min(1, Math.max(0, intensity)) * 10) * 10;
+  switch (pct) {
+    case 0:
+      return 'opacity-0';
+    case 10:
+      return 'opacity-10';
+    case 20:
+      return 'opacity-20';
+    case 30:
+      return 'opacity-30';
+    case 40:
+      return 'opacity-40';
+    case 50:
+      return 'opacity-50';
+    case 60:
+      return 'opacity-60';
+    case 70:
+      return 'opacity-70';
+    case 80:
+      return 'opacity-80';
+    case 90:
+      return 'opacity-90';
+    default:
+      return 'opacity-100';
+  }
+}
 
 function applyManualPixelFallback(
   imageData: ImageData,
@@ -105,9 +152,19 @@ function applyManualPixelFallback(
       const nr = r * 0.393 + g * 0.769 + b * 0.189;
       const ng = r * 0.349 + g * 0.686 + b * 0.168;
       const nb = r * 0.272 + g * 0.534 + b * 0.131;
-      r = Math.min(255, nr);
-      g = Math.min(255, ng);
-      b = Math.min(255, nb);
+      r = Math.min(255, nr * 0.92 + r * 0.08);
+      g = Math.min(255, ng * 0.92 + g * 0.08);
+      b = Math.min(255, nb * 0.92 + b * 0.08);
+    } else if (filterId === 'vintage') {
+      const sr = r * 0.393 + g * 0.769 + b * 0.189;
+      const sg = r * 0.349 + g * 0.686 + b * 0.168;
+      const sb = r * 0.272 + g * 0.534 + b * 0.131;
+      const mr = r * 0.54 + sr * 0.46;
+      const mg = g * 0.54 + sg * 0.46;
+      const mb = b * 0.54 + sb * 0.46;
+      r = Math.min(255, Math.max(0, (mr - 128) * 0.9 + 128 + 14));
+      g = Math.min(255, Math.max(0, (mg - 128) * 0.9 + 128 + 10));
+      b = Math.min(255, Math.max(0, (mb - 128) * 0.9 + 128 + 3));
     } else if (filterId === 'vintage_warm') {
       r = Math.min(255, r * 1.1 + 12);
       g = Math.min(255, g * 1.03 + 5);
@@ -425,3 +482,51 @@ export function drawFilteredBitmapToCanvas(
   const source = getOrientedSource(bitmap, crop.rotation || 0);
   drawFilteredSourceToCanvas(source, canvas, ctx, filterId, crop, intensity);
 }
+
+export async function renderFilteredImageBlob(
+  sourceUrl: string,
+  filterId: PhotoFilterId,
+  intensity = 1,
+  rotation: PhotoRotationDeg = 0
+): Promise<Blob | null> {
+  if ((filterId === 'original' || intensity <= 0.01) && rotation === 0) {
+    return null;
+  }
+
+  return await new Promise<Blob | null>((resolve) => {
+    const img = new Image();
+    img.crossOrigin = 'anonymous';
+    img.onload = () => {
+      try {
+        const source = getOrientedSource(img, rotation);
+        const dims = getSourceDimensions(source);
+        const canvas = document.createElement('canvas');
+        canvas.width = dims.width;
+        canvas.height = dims.height;
+        const ctx = canvas.getContext('2d');
+        if (!ctx) {
+          resolve(null);
+          return;
+        }
+        drawFilteredSourceToCanvas(
+          source,
+          canvas,
+          ctx,
+          filterId,
+          DEFAULT_PHOTO_CROP,
+          intensity
+        );
+        canvas.toBlob(
+          (blob) => resolve(blob),
+          'image/jpeg',
+          0.93
+        );
+      } catch {
+        resolve(null);
+      }
+    };
+    img.onerror = () => resolve(null);
+    img.src = sourceUrl;
+  });
+}
+

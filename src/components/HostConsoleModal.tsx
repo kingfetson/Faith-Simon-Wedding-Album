@@ -34,11 +34,15 @@ import { db, handleFirestoreError, OperationType } from '../firebase';
 import {
   approveRemovalRequest,
   cancelCohostInvite,
+  configureServerPasscode,
   createCohostInvite,
   declineRemovalRequest,
   deleteSiteAudioTrack,
+  fetchServerPasscodeStatus,
   formatFriendlyError,
   grantAdminByUid,
+  isHeicImageFile,
+  normalizePhotoFileForBrowser,
   revokeAdminRole,
   setAlbumActiveTrack,
   updateAlbumSettings,
@@ -125,6 +129,8 @@ export function HostConsoleModal({
   );
   const [passcodeEnabled, setPasscodeEnabled] = useState(album.passcodeEnabled);
   const [passcodePlaintext, setPasscodePlaintext] = useState('');
+  const [serverPasscodeConfigured, setServerPasscodeConfigured] = useState(false);
+  const [publicReadEnabled, setPublicReadEnabled] = useState(Boolean(album.publicReadEnabled));
   const [savingSettings, setSavingSettings] = useState(false);
   const [settingsSaved, setSettingsSaved] = useState(false);
   const [uploadingHeroKind, setUploadingHeroKind] = useState<'photo' | 'video' | null>(null);
@@ -157,9 +163,13 @@ export function HostConsoleModal({
     setHeroFocalPosition(album.heroFocalPosition || 'top');
     setPasscodeEnabled(album.passcodeEnabled);
     setPasscodePlaintext('');
+    setPublicReadEnabled(Boolean(album.publicReadEnabled));
     setSettingsSaved(false);
     setInviteSuccess('');
     setError('');
+    void fetchServerPasscodeStatus().then((status) => {
+      setServerPasscodeConfigured(status.configured);
+    });
   }, [open, album]);
 
   useEffect(() => {
@@ -258,6 +268,7 @@ export function HostConsoleModal({
         adminUser,
         request: req,
         adminNote: notes[req.id] || 'Removal consented by wedding host',
+        photo: photos.find((p) => p.id === req.photoId),
       });
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Unable to approve removal.');
@@ -378,6 +389,12 @@ export function HostConsoleModal({
     setSettingsSaved(false);
     setError('');
     try {
+      const serverStatus = await configureServerPasscode({
+        adminUser,
+        enabled: passcodeEnabled,
+        passcode: passcodePlaintext,
+      });
+      setServerPasscodeConfigured(serverStatus.configured);
       await updateAlbumSettings({
         title,
         subtitle,
@@ -388,6 +405,7 @@ export function HostConsoleModal({
         passcodeEnabled,
         passcodePlaintext,
         existingPasscodeSha256: album.passcodeSha256,
+        publicReadEnabled,
         activeTrackId: album.activeTrackId || '',
         seededHighlights: album.seededHighlights,
       });
@@ -403,18 +421,29 @@ export function HostConsoleModal({
   const handleUploadHeroPhoto = async (file: File | undefined) => {
     if (!file || !adminUser || uploadingHeroKind) return;
     const isValidPhoto =
-      ['image/jpeg', 'image/jpg', 'image/png', 'image/webp'].includes(
-        (file.type || '').toLowerCase()
-      ) || /\.(jpe?g|png|webp)$/i.test(file.name);
+      [
+        'image/jpeg',
+        'image/jpg',
+        'image/png',
+        'image/webp',
+        'image/heic',
+        'image/heif',
+        'image/heic-sequence',
+        'image/heif-sequence',
+      ].includes((file.type || '').toLowerCase()) ||
+      /\.(jpe?g|png|webp|heic|heif)$/i.test(file.name);
     if (!isValidPhoto) {
-      setError('Please select a JPEG, PNG, or WebP photograph for the hero cover.');
+      setError('Please select a JPEG, PNG, WebP, or HEIC photograph for the hero cover.');
       return;
     }
     setUploadingHeroKind('photo');
     setSettingsSaved(false);
     setError('');
     try {
-      const uploadedUrl = await uploadHeroImageFile(adminUser, file);
+      const normalizedFile = isHeicImageFile(file)
+        ? await normalizePhotoFileForBrowser(file, adminUser)
+        : file;
+      const uploadedUrl = await uploadHeroImageFile(adminUser, normalizedFile);
       setCoverImageUrl(uploadedUrl);
       setHeroMediaType('photo');
       await updateAlbumSettings({
@@ -425,8 +454,9 @@ export function HostConsoleModal({
         heroVideoUrl,
         heroFocalPosition,
         passcodeEnabled,
-        passcodePlaintext,
+        passcodePlaintext: '',
         existingPasscodeSha256: album.passcodeSha256,
+        publicReadEnabled,
         activeTrackId: album.activeTrackId || '',
         seededHighlights: album.seededHighlights,
       });
@@ -465,8 +495,9 @@ export function HostConsoleModal({
         heroVideoUrl: uploadedUrl,
         heroFocalPosition,
         passcodeEnabled,
-        passcodePlaintext,
+        passcodePlaintext: '',
         existingPasscodeSha256: album.passcodeSha256,
+        publicReadEnabled,
         activeTrackId: album.activeTrackId || '',
         seededHighlights: album.seededHighlights,
       });
@@ -1145,7 +1176,7 @@ export function HostConsoleModal({
                         <input
                           ref={heroPhotoInputRef}
                           type="file"
-                          accept="image/jpeg,image/png,image/webp"
+                          accept="image/jpeg,image/png,image/webp,image/heic,image/heif,.heic,.heif"
                           onChange={(e) => {
                             void handleUploadHeroPhoto(e.target.files?.[0]);
                             e.target.value = '';
@@ -1460,7 +1491,7 @@ export function HostConsoleModal({
                         Event Upload Passcode
                       </p>
                       <p className="text-xs text-[#52525B] dark:text-[#A1A1AA]">
-                        Require guests to enter a shared wedding passcode before uploading photos
+                        Require guests to enter a shared wedding passcode before uploading photos or videos
                       </p>
                     </div>
                   </div>
@@ -1485,7 +1516,7 @@ export function HostConsoleModal({
                       htmlFor="host-passcode-input"
                       className="block text-xs font-medium text-[#18181B] dark:text-[#F4F4F5] mb-1.5"
                     >
-                      {album.passcodeSha256
+                      {serverPasscodeConfigured || album.passcodeSha256
                         ? 'Set New Passcode (leave blank to keep current)'
                         : 'Set Reception Passcode'}
                     </label>
@@ -1499,6 +1530,30 @@ export function HostConsoleModal({
                     />
                   </div>
                 )}
+
+                <div className="pt-3 border-t border-[#E7E5E0] dark:border-[#27272A] flex items-center justify-between gap-4">
+                  <div>
+                    <p className="text-sm font-medium text-[#18181B] dark:text-[#F4F4F5]">
+                      Public Guest &amp; TV Browse Mode
+                    </p>
+                    <p className="text-xs text-[#52525B] dark:text-[#A1A1AA]">
+                      Let guests and reception TVs view live photos, wishes, and music in read-only mode before signing in
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-checked={publicReadEnabled}
+                    onClick={() => setPublicReadEnabled((p) => !p)}
+                    className={`px-3 py-1.5 text-xs font-medium rounded-lg transition-colors whitespace-nowrap shrink-0 ${
+                      publicReadEnabled
+                        ? 'bg-[#1B4332] dark:bg-[#2D6A4F] text-white'
+                        : 'bg-white dark:bg-[#141416] border border-[#E7E5E0] dark:border-[#27272A] text-[#52525B] dark:text-[#A1A1AA]'
+                    }`}
+                  >
+                    {publicReadEnabled ? 'Public Read On' : 'Sign-In Required'}
+                  </button>
+                </div>
               </div>
 
               <div className="flex items-center gap-4">

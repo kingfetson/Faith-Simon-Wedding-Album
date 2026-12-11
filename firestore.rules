@@ -34,13 +34,18 @@ service cloud.firestore {
       );
     }
 
+    function isPublicReadEnabled() {
+      return exists(/databases/$(database)/documents/albums/elena-marcus-2026) &&
+        get(/databases/$(database)/documents/albums/elena-marcus-2026).data.get('publicReadEnabled', false) == true;
+    }
+
     // --- Validation Blueprints ---
     function isValidAlbum(data) {
       return data.keys().hasAll(['title', 'subtitle', 'seededHighlights', 'updatedAt']) &&
         data.keys().hasOnly([
           'title', 'subtitle', 'coverImageUrl', 'heroMediaType', 'heroVideoUrl',
-          'heroFocalPosition', 'passcodeEnabled', 'passcodeSha256', 'activeTrackId',
-          'seededHighlights', 'updatedAt'
+          'heroFocalPosition', 'passcodeEnabled', 'passcodeSha256', 'publicReadEnabled',
+          'activeTrackId', 'seededHighlights', 'updatedAt'
         ]) &&
         data.title is string && data.title.size() >= 1 && data.title.size() <= 120 &&
         data.subtitle is string && data.subtitle.size() >= 1 && data.subtitle.size() <= 200 &&
@@ -50,6 +55,7 @@ service cloud.firestore {
         (!('heroFocalPosition' in data) || (data.heroFocalPosition is string && data.heroFocalPosition in ['top', 'center', 'bottom'])) &&
         (!('passcodeEnabled' in data) || data.passcodeEnabled is bool) &&
         (!('passcodeSha256' in data) || (data.passcodeSha256 is string && data.passcodeSha256.size() <= 64 && data.passcodeSha256.matches('^$|^[a-f0-9]{64}$'))) &&
+        (!('publicReadEnabled' in data) || data.publicReadEnabled is bool) &&
         (!('activeTrackId' in data) || (data.activeTrackId is string && data.activeTrackId.size() <= 128 && (data.activeTrackId == '' || isValidId(data.activeTrackId)))) &&
         data.seededHighlights is bool &&
         data.updatedAt is timestamp;
@@ -114,7 +120,7 @@ service cloud.firestore {
         data.keys().hasOnly([
           'albumId', 'imageUrl', 'caption', 'chapter', 'uploaderUid',
           'uploaderName', 'uploaderAvatar', 'width', 'height', 'isFeatured',
-          'focalPosition', 'mediaType', 'durationSeconds', 'thumbnailUrl',
+          'focalPosition', 'mediaType', 'filterId', 'durationSeconds', 'thumbnailUrl',
           'upscaledUrl', 'upscaledWidth', 'upscaledHeight', 'qualityTier',
           'taggedNames', 'status', 'commentCount', 'favoritesCount',
           'lastCommentId', 'activeRemovalRequestId', 'createdAt', 'updatedAt'
@@ -131,6 +137,7 @@ service cloud.firestore {
         (!('isFeatured' in data) || data.isFeatured is bool) &&
         (!('focalPosition' in data) || (data.focalPosition is string && data.focalPosition in ['top', 'center', 'bottom'])) &&
         (!('mediaType' in data) || (data.mediaType is string && data.mediaType in ['photo', 'video'])) &&
+        (!('filterId' in data) || (data.filterId is string && data.filterId in ['original', 'vintage', 'sepia', 'vintage_warm', 'golden_hour', 'grayscale', 'soft_matte', 'vibrant'])) &&
         (!('durationSeconds' in data) || (data.durationSeconds is number && data.durationSeconds >= 0 && data.durationSeconds <= 3600)) &&
         (!('thumbnailUrl' in data) || (data.thumbnailUrl is string && data.thumbnailUrl.size() <= 512)) &&
         (!('upscaledUrl' in data) || (data.upscaledUrl is string && data.upscaledUrl.size() <= 512)) &&
@@ -161,6 +168,18 @@ service cloud.firestore {
         data.authorName is string && data.authorName.size() >= 1 && data.authorName.size() <= 80 &&
         data.authorAvatar is string && data.authorAvatar.size() <= 512 &&
         data.body is string && data.body.size() >= 1 && data.body.size() <= 500 &&
+        data.createdAt is timestamp;
+    }
+
+    function isValidPhotoReaction(data) {
+      return data.keys().hasAll(['photoId', 'commentId', 'emojiKey', 'userUid', 'userName', 'createdAt']) &&
+        data.keys().hasOnly(['photoId', 'commentId', 'emojiKey', 'userUid', 'userName', 'createdAt']) &&
+        isValidId(data.photoId) &&
+        data.commentId is string && data.commentId.size() <= 128 &&
+        (data.commentId == '' || isValidId(data.commentId)) &&
+        data.emojiKey is string && data.emojiKey in ['cheers', 'clap', 'tears', 'heart', 'sparkle', 'party'] &&
+        isValidId(data.userUid) &&
+        data.userName is string && data.userName.size() >= 1 && data.userName.size() <= 80 &&
         data.createdAt is timestamp;
     }
 
@@ -201,20 +220,23 @@ service cloud.firestore {
 
     // 1. Albums metadata & seeding sentinel
     match /albums/{albumId} {
-      allow get: if isSignedIn() && isValidId(albumId) && (isAdmin() || albumId == 'elena-marcus-2026');
+      allow get: if isValidId(albumId) && (
+        (isSignedIn() && (isAdmin() || albumId == 'elena-marcus-2026')) ||
+        (albumId == 'elena-marcus-2026' && resource != null && resource.data.get('publicReadEnabled', false) == true)
+      );
       allow list: if isAdmin();
       allow create, update: if isAdmin() && isValidId(albumId) && isValidAlbum(incoming()) && incoming().updatedAt == request.time;
       allow delete: if false;
 
       // 1b. Uploaded Full MP3 Audio Music Tracks
       match /tracks/{trackId} {
-        allow get: if isSignedIn() && isValidId(albumId) && isValidId(trackId) && (
-          isAdmin() ||
-          albumId == 'elena-marcus-2026'
+        allow get: if isValidId(albumId) && isValidId(trackId) && (
+          (isSignedIn() && (isAdmin() || albumId == 'elena-marcus-2026')) ||
+          (albumId == 'elena-marcus-2026' && isPublicReadEnabled())
         );
-        allow list: if isSignedIn() && isValidId(albumId) && (
-          isAdmin() ||
-          albumId == 'elena-marcus-2026'
+        allow list: if isValidId(albumId) && (
+          (isSignedIn() && (isAdmin() || albumId == 'elena-marcus-2026')) ||
+          (albumId == 'elena-marcus-2026' && isPublicReadEnabled())
         );
         allow create: if isAdmin() && isValidId(albumId) && isValidId(trackId) &&
           isValidAudioTrack(incoming()) &&
@@ -291,13 +313,13 @@ service cloud.firestore {
 
     // 3. Shared Wedding Photos
     match /photos/{photoId} {
-      allow get: if isSignedIn() && isValidId(photoId) && (
-        isAdmin() ||
-        existing().albumId == 'elena-marcus-2026'
+      allow get: if isValidId(photoId) && (
+        (isSignedIn() && (isAdmin() || existing().albumId == 'elena-marcus-2026')) ||
+        (existing().albumId == 'elena-marcus-2026' && isPublicReadEnabled())
       );
-      allow list: if isSignedIn() && (
-        isAdmin() ||
-        existing().albumId == 'elena-marcus-2026'
+      allow list: if (
+        (isSignedIn() && (isAdmin() || existing().albumId == 'elena-marcus-2026')) ||
+        (existing().albumId == 'elena-marcus-2026' && isPublicReadEnabled())
       );
 
       allow create: if isVerifiedUser() && isValidId(photoId) &&
@@ -383,10 +405,12 @@ service cloud.firestore {
 
       // 4. Real-Time Photo Comments (Subcollection under Master Gate)
       match /comments/{commentId} {
-        allow get: if isSignedIn() && isValidId(photoId) && isValidId(commentId) &&
-          get(/databases/$(database)/documents/photos/$(photoId)).data.albumId == 'elena-marcus-2026';
-        allow list: if isSignedIn() && isValidId(photoId) &&
-          get(/databases/$(database)/documents/photos/$(photoId)).data.albumId == 'elena-marcus-2026';
+        allow get: if isValidId(photoId) && isValidId(commentId) &&
+          get(/databases/$(database)/documents/photos/$(photoId)).data.albumId == 'elena-marcus-2026' &&
+          (isSignedIn() || isPublicReadEnabled());
+        allow list: if isValidId(photoId) &&
+          get(/databases/$(database)/documents/photos/$(photoId)).data.albumId == 'elena-marcus-2026' &&
+          (isSignedIn() || isPublicReadEnabled());
 
         allow create: if isVerifiedUser() && isValidId(photoId) && isValidId(commentId) &&
           isValidComment(incoming()) &&
@@ -401,6 +425,41 @@ service cloud.firestore {
 
         allow update: if false;
         allow delete: if isAdmin() && isValidId(photoId) && isValidId(commentId);
+      }
+
+      // 4b. Quick Emoji Reactions on Moments & Guest Comments
+      match /reactions/{reactionId} {
+        allow get: if isValidId(photoId) && isValidId(reactionId) &&
+          get(/databases/$(database)/documents/photos/$(photoId)).data.albumId == 'elena-marcus-2026' &&
+          (isSignedIn() || isPublicReadEnabled());
+        allow list: if isValidId(photoId) &&
+          get(/databases/$(database)/documents/photos/$(photoId)).data.albumId == 'elena-marcus-2026' &&
+          (isSignedIn() || isPublicReadEnabled());
+
+        allow create: if isVerifiedUser() && isValidId(photoId) && isValidId(reactionId) &&
+          isValidPhotoReaction(incoming()) &&
+          incoming().photoId == photoId &&
+          incoming().userUid == request.auth.uid &&
+          incoming().createdAt == request.time &&
+          exists(/databases/$(database)/documents/photos/$(photoId)) &&
+          get(/databases/$(database)/documents/photos/$(photoId)).data.albumId == 'elena-marcus-2026' &&
+          (
+            (
+              incoming().commentId == '' &&
+              reactionId == request.auth.uid + '_photo_' + incoming().emojiKey
+            ) ||
+            (
+              incoming().commentId != '' &&
+              reactionId == request.auth.uid + '_' + incoming().commentId + '_' + incoming().emojiKey &&
+              exists(/databases/$(database)/documents/photos/$(photoId)/comments/$(incoming().commentId))
+            )
+          );
+
+        allow update: if false;
+        allow delete: if isValidId(photoId) && isValidId(reactionId) && (
+          (isVerifiedUser() && existing().userUid == request.auth.uid) ||
+          isAdmin()
+        );
       }
     }
 
@@ -496,13 +555,13 @@ service cloud.firestore {
 
     // 7. Written Guestbook Wishes & Toasts
     match /wishes/{wishId} {
-      allow get: if isSignedIn() && isValidId(wishId) && (
-        isAdmin() ||
-        existing().albumId == 'elena-marcus-2026'
+      allow get: if isValidId(wishId) && (
+        (isSignedIn() && (isAdmin() || existing().albumId == 'elena-marcus-2026')) ||
+        (existing().albumId == 'elena-marcus-2026' && isPublicReadEnabled())
       );
-      allow list: if isSignedIn() && (
-        isAdmin() ||
-        existing().albumId == 'elena-marcus-2026'
+      allow list: if (
+        (isSignedIn() && (isAdmin() || existing().albumId == 'elena-marcus-2026')) ||
+        (existing().albumId == 'elena-marcus-2026' && isPublicReadEnabled())
       );
       allow create: if isVerifiedUser() && isValidId(wishId) &&
         isValidWish(incoming()) &&

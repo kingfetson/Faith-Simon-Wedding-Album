@@ -7,7 +7,9 @@ import { promisify } from 'node:util';
 import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
 import express from 'express';
 import { getApp, getApps, initializeApp } from 'firebase-admin/app';
-import { getAuth } from 'firebase-admin/auth';
+import { type DecodedIdToken, getAuth } from 'firebase-admin/auth';
+import { getStorage } from 'firebase-admin/storage';
+import heicConvert from 'heic-convert';
 import sharp from 'sharp';
 import { createServer as createViteServer } from 'vite';
 
@@ -16,16 +18,80 @@ const execFileAsync = promisify(execFile);
 const firebaseConfigPath = path.resolve(process.cwd(), 'firebase-applet-config.json');
 const firebaseConfig = JSON.parse(fs.readFileSync(firebaseConfigPath, 'utf8')) as {
   projectId: string;
+  firestoreDatabaseId?: string;
+  storageBucket?: string;
 };
 
+const configuredBucketName = process.env.GCS_BUCKET?.trim() || '';
 const adminApp = getApps().length
   ? getApp()
-  : initializeApp({ projectId: firebaseConfig.projectId });
+  : initializeApp({
+      projectId: firebaseConfig.projectId,
+      ...(configuredBucketName ? { storageBucket: configuredBucketName } : {}),
+    });
 const adminAuth = getAuth(adminApp);
+const firestoreDatabaseId = firebaseConfig.firestoreDatabaseId || '(default)';
 
-const UPLOADS_DIR = path.resolve(process.cwd(), 'uploads');
+const UPLOADS_DIR = process.env.UPLOADS_DIR?.trim()
+  ? path.resolve(process.env.UPLOADS_DIR.trim())
+  : path.resolve(process.cwd(), 'uploads');
 const ASSETS_IMAGES_DIR = path.resolve(process.cwd(), 'src', 'assets', 'images');
 fs.mkdirSync(UPLOADS_DIR, { recursive: true });
+
+let gcsBucketReady: boolean | null = null;
+async function getOptionalStorageBucket() {
+  if (!configuredBucketName) return null;
+  const bucket = getStorage(adminApp).bucket(configuredBucketName);
+  if (gcsBucketReady === null) {
+    try {
+      const [exists] = await bucket.exists();
+      gcsBucketReady = Boolean(exists);
+    } catch {
+      gcsBucketReady = false;
+    }
+  }
+  return gcsBucketReady ? bucket : null;
+}
+
+async function mirrorFileToCloudStorage(filename: string, localPath: string): Promise<void> {
+  const bucket = await getOptionalStorageBucket();
+  if (!bucket) return;
+  try {
+    await bucket.upload(localPath, {
+      destination: `uploads/${filename}`,
+      resumable: false,
+      metadata: {
+        cacheControl: 'public, max-age=31536000, immutable',
+      },
+    });
+  } catch {
+    // Non-fatal fallback to local UPLOADS_DIR
+  }
+}
+
+async function restoreFileFromCloudStorage(filename: string, localPath: string): Promise<boolean> {
+  const bucket = await getOptionalStorageBucket();
+  if (!bucket) return false;
+  try {
+    const file = bucket.file(`uploads/${filename}`);
+    const [exists] = await file.exists();
+    if (!exists) return false;
+    await file.download({ destination: localPath });
+    return fs.existsSync(localPath);
+  } catch {
+    return false;
+  }
+}
+
+async function removeFileFromCloudStorage(filename: string): Promise<void> {
+  const bucket = await getOptionalStorageBucket();
+  if (!bucket) return;
+  try {
+    await bucket.file(`uploads/${filename}`).delete({ ignoreNotFound: true });
+  } catch {
+    // Non-fatal
+  }
+}
 
 const SAFE_FILENAME_RE = /^[a-zA-Z0-9_-]+\.(jpg|jpeg|png|webp|mp4|webm|mov|mp3|m4a|wav|ogg|aac)$/;
 const SAFE_ASSET_RE = /^[a-zA-Z0-9_-]+\.(jpg|jpeg|png|webp)$/;
@@ -152,14 +218,16 @@ function pruneStaleUpscaleJobs() {
   }
 }
 
-function resolveSafeSourcePath(sourceUrl: string): string | null {
+async function resolveSafeSourcePath(sourceUrl: string): Promise<string | null> {
   const cleanUrl = sourceUrl.split('?')[0].trim();
   if (cleanUrl.startsWith('/api/uploads/')) {
     const filename = cleanUrl.slice('/api/uploads/'.length);
     if (!SAFE_FILENAME_RE.test(filename)) return null;
     const resolved = path.resolve(UPLOADS_DIR, filename);
     if (!resolved.startsWith(UPLOADS_DIR + path.sep)) return null;
-    return fs.existsSync(resolved) ? resolved : null;
+    if (fs.existsSync(resolved)) return resolved;
+    const restored = await restoreFileFromCloudStorage(filename, resolved);
+    return restored ? resolved : null;
   }
   if (cleanUrl.startsWith('/src/assets/images/')) {
     const filename = cleanUrl.slice('/src/assets/images/'.length);
@@ -189,6 +257,97 @@ function pruneStaleUploadSessions() {
 }
 const BOOTSTRAPPED_ADMIN_EMAIL = 'jubileefestus@gmail.com';
 
+// Server-side salted scrypt passcode store + HMAC token issuer
+interface StoredPasscodeConfig {
+  enabled: boolean;
+  saltHex: string;
+  hashHex: string;
+  updatedAt: number;
+}
+
+const PASSCODE_FILE_PATH = path.join(UPLOADS_DIR, '.reception_passcode.json');
+const PASSCODE_SIGNING_KEY = crypto.randomBytes(32);
+
+function readStoredPasscodeConfig(): StoredPasscodeConfig | null {
+  try {
+    if (!fs.existsSync(PASSCODE_FILE_PATH)) return null;
+    const parsed = JSON.parse(fs.readFileSync(PASSCODE_FILE_PATH, 'utf8')) as StoredPasscodeConfig;
+    if (typeof parsed?.enabled !== 'boolean') return null;
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+function writeStoredPasscodeConfig(config: StoredPasscodeConfig): void {
+  fs.writeFileSync(PASSCODE_FILE_PATH, JSON.stringify(config), 'utf8');
+}
+
+function getEnvPasscode(): string {
+  return process.env.RECEPTION_PASSCODE?.trim() || '';
+}
+
+function getServerPasscodeStatus(): { enabled: boolean; configured: boolean } {
+  const envCode = getEnvPasscode();
+  if (envCode) {
+    return { enabled: true, configured: true };
+  }
+  const stored = readStoredPasscodeConfig();
+  if (!stored) return { enabled: false, configured: false };
+  const hasHash = Boolean(stored.saltHex && stored.hashHex);
+  return { enabled: stored.enabled && hasHash, configured: hasHash };
+}
+
+function verifyPasscodeAgainstServer(candidate: string): boolean {
+  const normalized = candidate.trim();
+  if (!normalized) return false;
+  const envCode = getEnvPasscode();
+  if (envCode) {
+    const a = Buffer.from(normalized, 'utf8');
+    const b = Buffer.from(envCode, 'utf8');
+    if (a.length !== b.length) return false;
+    return crypto.timingSafeEqual(a, b);
+  }
+  const stored = readStoredPasscodeConfig();
+  if (!stored || !stored.enabled || !stored.saltHex || !stored.hashHex) return false;
+  try {
+    const derived = crypto.scryptSync(normalized, Buffer.from(stored.saltHex, 'hex'), 64);
+    const expected = Buffer.from(stored.hashHex, 'hex');
+    if (derived.length !== expected.length) return false;
+    return crypto.timingSafeEqual(derived, expected);
+  } catch {
+    return false;
+  }
+}
+
+function issuePasscodeToken(uid: string): string {
+  const exp = Date.now() + 24 * 60 * 60 * 1000;
+  const payload = `${uid}.${exp}`;
+  const sig = crypto
+    .createHmac('sha256', PASSCODE_SIGNING_KEY)
+    .update(payload)
+    .digest('base64url');
+  return `${payload}.${sig}`;
+}
+
+function verifyPasscodeToken(tokenHeader: unknown, uid: string): boolean {
+  if (typeof tokenHeader !== 'string' || !tokenHeader.trim()) return false;
+  const parts = tokenHeader.trim().split('.');
+  if (parts.length !== 3) return false;
+  const [tokenUid, expStr, sig] = parts;
+  if (tokenUid !== uid) return false;
+  const exp = Number(expStr);
+  if (!Number.isFinite(exp) || exp < Date.now()) return false;
+  const expectedSig = crypto
+    .createHmac('sha256', PASSCODE_SIGNING_KEY)
+    .update(`${tokenUid}.${expStr}`)
+    .digest('base64url');
+  const a = Buffer.from(sig, 'utf8');
+  const b = Buffer.from(expectedSig, 'utf8');
+  if (a.length !== b.length) return false;
+  return crypto.timingSafeEqual(a, b);
+}
+
 const VALID_CHAPTERS = ['ceremony', 'cocktail', 'dinner', 'dancing', 'portraits'] as const;
 type ValidChapter = (typeof VALID_CHAPTERS)[number];
 
@@ -213,7 +372,12 @@ function getGeminiClient(): GoogleGenAI | null {
   });
 }
 
-async function verifyBearerUser(req: express.Request) {
+interface VerifiedAuthContext {
+  user: DecodedIdToken;
+  token: string;
+}
+
+async function verifyBearerUser(req: express.Request): Promise<VerifiedAuthContext | null> {
   const authHeader = req.headers.authorization;
   if (!authHeader || !authHeader.startsWith('Bearer ')) {
     return null;
@@ -223,15 +387,168 @@ async function verifyBearerUser(req: express.Request) {
   try {
     const decoded = await adminAuth.verifyIdToken(token);
     if (!decoded.email_verified) return null;
-    return decoded;
+    return { user: decoded, token };
   } catch {
     return null;
   }
 }
 
+async function isVerifiedAdminOrCohost(authCtx: VerifiedAuthContext): Promise<boolean> {
+  const { user, token } = authCtx;
+  if (user.email === BOOTSTRAPPED_ADMIN_EMAIL && user.email_verified) {
+    return true;
+  }
+  if (!/^[a-zA-Z0-9_-]{1,128}$/.test(user.uid)) return false;
+  try {
+    const adminDocUrl = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(
+      firebaseConfig.projectId
+    )}/databases/${encodeURIComponent(firestoreDatabaseId)}/documents/admins/${encodeURIComponent(
+      user.uid
+    )}`;
+    const res = await fetch(adminDocUrl, {
+      method: 'GET',
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    return res.ok;
+  } catch {
+    return false;
+  }
+}
+
+async function enforceUploadPasscode(
+  req: express.Request,
+  authCtx: VerifiedAuthContext
+): Promise<boolean> {
+  const status = getServerPasscodeStatus();
+  if (!status.enabled) return true;
+  if (verifyPasscodeToken(req.headers['x-reception-passcode-token'], authCtx.user.uid)) {
+    return true;
+  }
+  return await isVerifiedAdminOrCohost(authCtx);
+}
+
 async function startServer() {
   const app = express();
   app.use(express.json({ limit: '35mb' }));
+
+  app.get('/api/passcode/status', (_req, res) => {
+    res.json(getServerPasscodeStatus());
+  });
+
+  app.post('/api/passcode/configure', async (req, res) => {
+    const authCtx = await verifyBearerUser(req);
+    if (!authCtx || !(await isVerifiedAdminOrCohost(authCtx))) {
+      res.status(403).json({ error: 'Host admin permissions are required.' });
+      return;
+    }
+
+    const body = req.body as { enabled?: unknown; passcode?: unknown };
+    const enabled = Boolean(body?.enabled);
+    const plaintext = typeof body?.passcode === 'string' ? body.passcode.trim() : '';
+
+    if (!enabled) {
+      const existing = readStoredPasscodeConfig();
+      writeStoredPasscodeConfig({
+        enabled: false,
+        saltHex: existing?.saltHex || '',
+        hashHex: existing?.hashHex || '',
+        updatedAt: Date.now(),
+      });
+      res.json(getServerPasscodeStatus());
+      return;
+    }
+
+    if (plaintext) {
+      if (plaintext.length < 2 || plaintext.length > 64) {
+        res.status(400).json({ error: 'Passcode must be between 2 and 64 characters.' });
+        return;
+      }
+      const salt = crypto.randomBytes(16);
+      const hash = crypto.scryptSync(plaintext, salt, 64);
+      writeStoredPasscodeConfig({
+        enabled: true,
+        saltHex: salt.toString('hex'),
+        hashHex: hash.toString('hex'),
+        updatedAt: Date.now(),
+      });
+      res.json(getServerPasscodeStatus());
+      return;
+    }
+
+    const existing = readStoredPasscodeConfig();
+    if (getEnvPasscode() || (existing && existing.saltHex && existing.hashHex)) {
+      if (existing) {
+        writeStoredPasscodeConfig({
+          ...existing,
+          enabled: true,
+          updatedAt: Date.now(),
+        });
+      }
+      res.json(getServerPasscodeStatus());
+      return;
+    }
+
+    res.status(400).json({ error: 'Please enter a reception passcode to enable protection.' });
+  });
+
+  app.post('/api/passcode/verify', async (req, res) => {
+    const authCtx = await verifyBearerUser(req);
+    if (!authCtx) {
+      res.status(401).json({ error: 'Authentication with a verified Google account is required.' });
+      return;
+    }
+
+    const status = getServerPasscodeStatus();
+    if (!status.enabled) {
+      res.json({ valid: true, token: issuePasscodeToken(authCtx.user.uid) });
+      return;
+    }
+
+    const body = req.body as { passcode?: unknown };
+    const candidate = typeof body?.passcode === 'string' ? body.passcode : '';
+    if (!verifyPasscodeAgainstServer(candidate)) {
+      res.status(403).json({ error: 'Incorrect reception passcode. Check your table card and try again.' });
+      return;
+    }
+
+    res.json({ valid: true, token: issuePasscodeToken(authCtx.user.uid) });
+  });
+
+  app.post(
+    '/api/convert/heic',
+    express.raw({
+      type: ['image/heic', 'image/heif', 'image/heic-sequence', 'image/heif-sequence', 'application/octet-stream'],
+      limit: MAX_UPLOAD_BYTES,
+    }),
+    async (req, res) => {
+      const authCtx = await verifyBearerUser(req);
+      if (!authCtx) {
+        res.status(401).json({ error: 'Authentication with a verified Google account is required.' });
+        return;
+      }
+
+      if (!Buffer.isBuffer(req.body) || req.body.length === 0) {
+        res.status(400).json({ error: 'Empty HEIC photograph payload.' });
+        return;
+      }
+
+      try {
+        const converted = await heicConvert({
+          buffer: req.body,
+          format: 'JPEG',
+          quality: 0.94,
+        });
+        const jpegBuffer = await sharp(Buffer.from(converted))
+          .rotate()
+          .jpeg({ quality: 92, mozjpeg: true })
+          .toBuffer();
+
+        res.status(200).type('image/jpeg').send(jpegBuffer);
+      } catch {
+        res.status(400).json({ error: 'Unable to convert HEIC photograph to JPEG.' });
+      }
+    }
+  );
 
   app.post(
     '/api/uploads/binary',
@@ -240,9 +557,13 @@ async function startServer() {
       limit: MAX_UPLOAD_BYTES,
     }),
     async (req, res) => {
-      const user = await verifyBearerUser(req);
-      if (!user) {
+      const authCtx = await verifyBearerUser(req);
+      if (!authCtx) {
         res.status(401).json({ error: 'Authentication with a verified Google account is required.' });
+        return;
+      }
+      if (!(await enforceUploadPasscode(req, authCtx))) {
+        res.status(403).json({ error: 'Reception passcode unlock is required before uploading.' });
         return;
       }
 
@@ -270,6 +591,7 @@ async function startServer() {
       const filename = `${Date.now()}_${crypto.randomBytes(8).toString('hex')}.${ext}`;
       const targetPath = path.join(UPLOADS_DIR, filename);
       await fs.promises.writeFile(targetPath, req.body);
+      await mirrorFileToCloudStorage(filename, targetPath);
 
       res.status(201).json({ url: `/api/uploads/${filename}` });
     }
@@ -295,9 +617,9 @@ async function startServer() {
       limit: MAX_AUDIO_BYTES,
     }),
     async (req, res) => {
-      const user = await verifyBearerUser(req);
-      if (!user) {
-        res.status(401).json({ error: 'Authentication with a verified Google account is required.' });
+      const authCtx = await verifyBearerUser(req);
+      if (!authCtx || !(await isVerifiedAdminOrCohost(authCtx))) {
+        res.status(401).json({ error: 'Authentication with a verified Google host account is required.' });
         return;
       }
 
@@ -333,15 +655,20 @@ async function startServer() {
       const filename = `aud_${Date.now()}_${crypto.randomBytes(8).toString('hex')}.${ext}`;
       const targetPath = path.join(UPLOADS_DIR, filename);
       await fs.promises.writeFile(targetPath, req.body);
+      await mirrorFileToCloudStorage(filename, targetPath);
 
       res.status(201).json({ url: `/api/uploads/${filename}` });
     }
   );
 
   app.post('/api/uploads', async (req, res) => {
-    const user = await verifyBearerUser(req);
-    if (!user) {
+    const authCtx = await verifyBearerUser(req);
+    if (!authCtx) {
       res.status(401).json({ error: 'Authentication with a verified Google account is required.' });
+      return;
+    }
+    if (!(await enforceUploadPasscode(req, authCtx))) {
+      res.status(403).json({ error: 'Reception passcode unlock is required before uploading.' });
       return;
     }
 
@@ -367,16 +694,22 @@ async function startServer() {
     const filename = `${Date.now()}_${crypto.randomBytes(8).toString('hex')}.${ext}`;
     const targetPath = path.join(UPLOADS_DIR, filename);
     await fs.promises.writeFile(targetPath, buffer);
+    await mirrorFileToCloudStorage(filename, targetPath);
 
     res.status(201).json({ url: `/api/uploads/${filename}` });
   });
 
   app.post('/api/uploads/video/init', async (req, res) => {
-    const user = await verifyBearerUser(req);
-    if (!user) {
+    const authCtx = await verifyBearerUser(req);
+    if (!authCtx) {
       res.status(401).json({ error: 'Authentication with a verified Google account is required.' });
       return;
     }
+    if (!(await enforceUploadPasscode(req, authCtx))) {
+      res.status(403).json({ error: 'Reception passcode unlock is required before uploading.' });
+      return;
+    }
+    const user = authCtx.user;
 
     pruneStaleUploadSessions();
 
@@ -427,11 +760,12 @@ async function startServer() {
       limit: MAX_VIDEO_CHUNK_BYTES,
     }),
     async (req, res) => {
-      const user = await verifyBearerUser(req);
-      if (!user) {
+      const authCtx = await verifyBearerUser(req);
+      if (!authCtx) {
         res.status(401).json({ error: 'Authentication with a verified Google account is required.' });
         return;
       }
+      const user = authCtx.user;
 
       const uploadId = String(req.headers['x-upload-id'] || '').trim();
       const chunkIndex = Number(req.headers['x-chunk-index']);
@@ -483,11 +817,12 @@ async function startServer() {
   );
 
   app.post('/api/uploads/video/complete', async (req, res) => {
-    const user = await verifyBearerUser(req);
-    if (!user) {
+    const authCtx = await verifyBearerUser(req);
+    if (!authCtx) {
       res.status(401).json({ error: 'Authentication with a verified Google account is required.' });
       return;
     }
+    const user = authCtx.user;
 
     const body = req.body as { uploadId?: unknown };
     const uploadId = typeof body?.uploadId === 'string' ? body.uploadId.trim() : '';
@@ -508,14 +843,19 @@ async function startServer() {
     await fs.promises.rename(session.tempPath, targetPath);
     fs.promises.unlink(session.metaPath).catch(() => {});
     chunkUploadSessions.delete(uploadId);
+    await mirrorFileToCloudStorage(session.finalFilename, targetPath);
 
     res.status(201).json({ url: `/api/uploads/${session.finalFilename}` });
   });
 
   app.post('/api/uploads/video', async (req, res) => {
-    const user = await verifyBearerUser(req);
-    if (!user) {
+    const authCtx = await verifyBearerUser(req);
+    if (!authCtx) {
       res.status(401).json({ error: 'Authentication with a verified Google account is required.' });
+      return;
+    }
+    if (!(await enforceUploadPasscode(req, authCtx))) {
+      res.status(403).json({ error: 'Reception passcode unlock is required before uploading.' });
       return;
     }
 
@@ -576,15 +916,17 @@ async function startServer() {
         }
         return;
       }
-      if (!res.headersSent) {
-        res.status(201).json({ url: `/api/uploads/${filename}` });
-      }
+      void mirrorFileToCloudStorage(filename, targetPath).finally(() => {
+        if (!res.headersSent) {
+          res.status(201).json({ url: `/api/uploads/${filename}` });
+        }
+      });
     });
 
     req.pipe(writeStream);
   });
 
-  app.get('/api/uploads/:filename', (req, res) => {
+  app.get('/api/uploads/:filename', async (req, res) => {
     const { filename } = req.params;
     if (!SAFE_FILENAME_RE.test(filename)) {
       res.status(400).json({ error: 'Invalid filename.' });
@@ -593,8 +935,11 @@ async function startServer() {
 
     const targetPath = path.join(UPLOADS_DIR, filename);
     if (!fs.existsSync(targetPath)) {
-      res.status(404).json({ error: 'Photo not found.' });
-      return;
+      const restored = await restoreFileFromCloudStorage(filename, targetPath);
+      if (!restored) {
+        res.status(404).json({ error: 'Media file not found.' });
+        return;
+      }
     }
 
     res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
@@ -606,9 +951,9 @@ async function startServer() {
   });
 
   app.delete('/api/uploads/:filename', async (req, res) => {
-    const user = await verifyBearerUser(req);
-    if (!user || user.email !== BOOTSTRAPPED_ADMIN_EMAIL) {
-      res.status(403).json({ error: 'Admin consent required to remove stored media.' });
+    const authCtx = await verifyBearerUser(req);
+    if (!authCtx || !(await isVerifiedAdminOrCohost(authCtx))) {
+      res.status(403).json({ error: 'Host admin consent required to remove stored media.' });
       return;
     }
 
@@ -622,16 +967,18 @@ async function startServer() {
     if (fs.existsSync(targetPath)) {
       fs.unlinkSync(targetPath);
     }
+    await removeFileFromCloudStorage(filename);
 
     res.json({ deleted: true });
   });
 
   app.post('/api/upscale', async (req, res) => {
-    const user = await verifyBearerUser(req);
-    if (!user) {
+    const authCtx = await verifyBearerUser(req);
+    if (!authCtx) {
       res.status(401).json({ error: 'Authentication with a verified Google account is required.' });
       return;
     }
+    const user = authCtx.user;
 
     pruneStaleUpscaleJobs();
 
@@ -645,7 +992,7 @@ async function startServer() {
     const mediaType = body?.mediaType === 'video' ? 'video' : 'photo';
     const targetPreset = body?.targetPreset === 'hd' ? 'hd' : 'uhd';
 
-    const sourcePath = resolveSafeSourcePath(sourceUrl);
+    const sourcePath = await resolveSafeSourcePath(sourceUrl);
     if (!sourcePath) {
       res.status(404).json({ error: 'Source media file was not found on the server.' });
       return;
@@ -691,6 +1038,8 @@ async function startServer() {
             mozjpeg: true,
           })
           .toFile(outPath);
+
+        await mirrorFileToCloudStorage(outFilename, outPath);
 
         const finalW = info.width || targetW;
         const finalH = info.height || targetH;
@@ -839,9 +1188,11 @@ async function startServer() {
 
       proc.on('close', (code) => {
         if (code === 0 && fs.existsSync(outPath)) {
-          job.status = 'done';
-          job.progress = 100;
-          job.url = `/api/uploads/${outFilename}`;
+          void mirrorFileToCloudStorage(outFilename, outPath).finally(() => {
+            job.status = 'done';
+            job.progress = 100;
+            job.url = `/api/uploads/${outFilename}`;
+          });
         } else {
           job.status = 'error';
           job.error = 'Video upscaling failed during encoding.';
@@ -858,11 +1209,12 @@ async function startServer() {
   });
 
   app.get('/api/upscale/status/:jobId', async (req, res) => {
-    const user = await verifyBearerUser(req);
-    if (!user) {
+    const authCtx = await verifyBearerUser(req);
+    if (!authCtx) {
       res.status(401).json({ error: 'Authentication required.' });
       return;
     }
+    const user = authCtx.user;
 
     const jobId = String(req.params.jobId || '').trim();
     const job = upscaleJobs.get(jobId);
@@ -875,8 +1227,8 @@ async function startServer() {
   });
 
   app.post('/api/caption', async (req, res) => {
-    const user = await verifyBearerUser(req);
-    if (!user) {
+    const authCtx = await verifyBearerUser(req);
+    if (!authCtx) {
       res.status(401).json({ error: 'Authentication with a verified Google account is required.' });
       return;
     }
@@ -894,6 +1246,7 @@ async function startServer() {
       chapter?: unknown;
       albumTitle?: unknown;
       albumSubtitle?: unknown;
+      tone?: unknown;
     };
 
     if (typeof body?.dataUrl !== 'string') {
@@ -916,6 +1269,9 @@ async function startServer() {
     const mimeType = `image/${match[1]}`;
     const rawChapter = typeof body.chapter === 'string' ? body.chapter.trim() : '';
     const chapterLabel = CHAPTER_LABELS[rawChapter] || 'Wedding Celebration';
+    const rawTone = typeof body.tone === 'string' ? body.tone.trim().toLowerCase() : 'witty';
+    const tone =
+      rawTone === 'romantic' || rawTone === 'candid' ? rawTone : 'witty';
     const albumTitle =
       typeof body.albumTitle === 'string' && body.albumTitle.trim()
         ? body.albumTitle.trim().slice(0, 120)
@@ -924,6 +1280,13 @@ async function startServer() {
       typeof body.albumSubtitle === 'string' && body.albumSubtitle.trim()
         ? body.albumSubtitle.trim().slice(0, 200)
         : 'Villa Cortona · September 19, 2026';
+
+    const toneGuidance =
+      tone === 'romantic'
+        ? 'Tone: Warm, poetic, and deeply heartfelt with editorial elegance.'
+        : tone === 'candid'
+          ? 'Tone: Breezy, authentic, documentary-style humor capturing unscripted wedding joy.'
+          : 'Tone: Clever, charming, and genuinely witty wedding captions—playful wordplay, lighthearted humor, and sharp visual observations tailored to what is actually happening in this photo (no cheesy clichés or cringe puns).';
 
     const imagePart = {
       inlineData: {
@@ -934,10 +1297,11 @@ async function startServer() {
 
     const textPart = {
       text: [
-        `Wedding Album Theme: ${albumTitle} (${albumSubtitle}).`,
+        `Wedding Album: ${albumTitle} (${albumSubtitle}).`,
         `Current Selected Chapter: ${chapterLabel}.`,
-        'Analyze this wedding photograph and return structured JSON with:',
-        '- caption: one evocative, heartfelt wedding album caption inspired by the scene and wedding theme.',
+        toneGuidance,
+        'Analyze the specific details in this wedding photograph (expressions, outfits, drinks, dancing, decor, setting) and return structured JSON with:',
+        '- captions: 3 distinct, creative wedding album caption options (8 to 24 words each, max 200 chars, no hashtags, emojis, or quotation marks). Make option 1 the sharpest crowd-pleaser.',
         '- chapter: best matching wedding chapter key from ceremony, cocktail, dinner, dancing, or portraits.',
         '- tags: 1 to 3 concise scene or moment keywords (never invented personal names).',
       ].join('\n'),
@@ -953,10 +1317,11 @@ async function startServer() {
           responseSchema: {
             type: Type.OBJECT,
             properties: {
-              caption: {
-                type: Type.STRING,
+              captions: {
+                type: Type.ARRAY,
+                items: { type: Type.STRING },
                 description:
-                  'One warm, romantic or candid wedding album caption (10 to 28 words, max 240 characters, no hashtags or quotes).',
+                  'Exactly 3 distinct wedding album caption options tailored to visible details in the photo (8 to 24 words each, no hashtags, emojis, or surrounding quotes).',
               },
               chapter: {
                 type: Type.STRING,
@@ -970,33 +1335,54 @@ async function startServer() {
                   '1 to 3 short descriptive scene or moment keywords (2 to 3 words each, e.g. Vow Exchange, Champagne Toast, Cake Cutting, First Dance). Do not invent names.',
               },
             },
-            required: ['caption', 'chapter', 'tags'],
+            required: ['captions', 'chapter', 'tags'],
           },
           systemInstruction:
-            'You are an editorial wedding photographer and album curator. Analyze the wedding photograph and return strict JSON containing a natural caption (10 to 28 words, max 240 chars, no hashtags, emojis, or surrounding quotation marks), the single best chapter key ("ceremony", "cocktail", "dinner", "dancing", or "portraits"), and 1 to 3 concise scene keywords without inventing guest names.',
+            'You are a sharp, witty editorial wedding photographer and caption writer. Look closely at what is happening in the photograph and write 3 distinct, natural wedding captions grounded in the visual scene (no hashtags, emojis, or quotation marks), plus the single best chapter key ("ceremony", "cocktail", "dinner", "dancing", or "portraits") and 1 to 3 concise scene keywords without inventing guest names.',
         },
       });
 
       const rawText = (response.text ?? '').trim();
-      let parsed: { caption?: unknown; chapter?: unknown; tags?: unknown } = {};
+      let parsed: { captions?: unknown; caption?: unknown; chapter?: unknown; tags?: unknown } = {};
       try {
         parsed = JSON.parse(rawText) as {
+          captions?: unknown;
           caption?: unknown;
           chapter?: unknown;
           tags?: unknown;
         };
       } catch {
-        parsed = { caption: rawText };
+        parsed = { captions: [rawText] };
       }
 
-      const rawCaption = typeof parsed.caption === 'string' ? parsed.caption : '';
-      const cleanedCaption = rawCaption
-        .replace(/^["'“”]+|["'“”]+$/g, '')
-        .replace(/\s+/g, ' ')
-        .trim()
-        .slice(0, 400);
+      const normalizeCaption = (val: unknown): string =>
+        typeof val === 'string'
+          ? val
+              .replace(/^["'“”]+|["'“”]+$/g, '')
+              .replace(/\s+/g, ' ')
+              .trim()
+              .slice(0, 400)
+          : '';
 
-      if (!cleanedCaption) {
+      const rawCandidates = [
+        ...(Array.isArray(parsed.captions) ? parsed.captions : []),
+        ...(typeof parsed.caption === 'string' ? [parsed.caption] : []),
+      ]
+        .map(normalizeCaption)
+        .filter(Boolean);
+
+      const cleanedCaptions: string[] = [];
+      const seenCaptions = new Set<string>();
+      for (const candidate of rawCandidates) {
+        const key = candidate.toLowerCase();
+        if (!seenCaptions.has(key)) {
+          seenCaptions.add(key);
+          cleanedCaptions.push(candidate);
+        }
+        if (cleanedCaptions.length >= 3) break;
+      }
+
+      if (cleanedCaptions.length === 0) {
         res.status(502).json({ error: 'Could not generate a caption for this photograph.' });
         return;
       }
@@ -1021,7 +1407,9 @@ async function startServer() {
         : [];
 
       res.json({
-        caption: cleanedCaption,
+        caption: cleanedCaptions[0],
+        captions: cleanedCaptions,
+        tone,
         chapter: detectedChapter,
         tags: cleanTags,
       });
@@ -1046,6 +1434,37 @@ async function startServer() {
       res.status(502).json({ error: message });
     }
   });
+
+  app.use('/api', (_req, res) => {
+    res.status(404).json({ error: 'API endpoint not found.' });
+  });
+
+  app.use(
+    '/api',
+    (
+      err: unknown,
+      _req: express.Request,
+      res: express.Response,
+      _next: express.NextFunction
+    ) => {
+      const errObj = err as { type?: string; status?: number; statusCode?: number; message?: string };
+      if (errObj?.type === 'entity.too.large' || errObj?.status === 413 || errObj?.statusCode === 413) {
+        res.status(413).json({ error: 'Uploaded file or payload exceeds the maximum size limit.' });
+        return;
+      }
+      if (errObj?.type === 'entity.parse.failed' || err instanceof SyntaxError) {
+        res.status(400).json({ error: 'Invalid JSON request payload.' });
+        return;
+      }
+      const status =
+        typeof errObj?.status === 'number' && errObj.status >= 400 && errObj.status < 600
+          ? errObj.status
+          : 500;
+      res.status(status).json({
+        error: status >= 500 ? 'Internal server error.' : errObj?.message || 'Request failed.',
+      });
+    }
+  );
 
   const httpServer = http.createServer(app);
   httpServer.requestTimeout = 0;

@@ -55,6 +55,15 @@ html.dark {
   }
 }
 
+@keyframes cinematicCrossfadeOut {
+  0% {
+    opacity: 1;
+  }
+  100% {
+    opacity: 0;
+  }
+}
+
 .animate-ken-burns-a {
   animation: kenBurnsA 11s ease-in-out infinite alternate;
   will-change: transform;
@@ -73,6 +82,10 @@ html.dark {
   animation: cinematicCrossfade 850ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
 }
 
+.animate-cinematic-fade-out {
+  animation: cinematicCrossfadeOut 850ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+
 @media print {
   html,
   body {
@@ -81,3 +94,40 @@ html.dark {
     color-scheme: light !important;
   }
 }
+
+.photo-filter-vintage {
+  filter: sepia(46%) contrast(90%) brightness(105%) saturate(82%) hue-rotate(-6deg);
+}
+
+.photo-filter-sepia {
+  filter: sepia(92%) contrast(106%) brightness(101%) saturate(95%);
+}
+
+.photo-filter-vintage-warm {
+  filter: sepia(36%) saturate(122%) contrast(95%) brightness(104%);
+}
+
+.photo-filter-golden-hour {
+  filter: sepia(18%) saturate(132%) contrast(106%) brightness(104%);
+}
+
+.photo-filter-grayscale {
+  filter: grayscale(100%) contrast(116%) brightness(102%);
+}
+
+.photo-filter-soft-matte {
+  filter: contrast(88%) brightness(106%) saturate(90%);
+}
+
+.photo-filter-vibrant {
+  filter: saturate(152%) contrast(110%) brightness(103%);
+}
+
+.photo-vignette-soft {
+  background: radial-gradient(circle, rgba(0, 0, 0, 0) 46%, rgba(16, 12, 8, 0.16) 100%);
+}
+
+.photo-vignette-medium {
+  background: radial-gradient(circle, rgba(0, 0, 0, 0) 42%, rgba(18, 12, 6, 0.28) 100%);
+}
+

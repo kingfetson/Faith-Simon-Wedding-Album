@@ -23,6 +23,7 @@ import {
   HERO_COVER_IMAGE,
   type AlbumRecord,
   type AudioTrackRecord,
+  type CommentReactionKey,
   type CommentRecord,
   type FocalPosition,
   type HeroMediaType,
@@ -40,8 +41,10 @@ import {
   getOrientedDimensions,
   getOrientedSource,
   getSourceDimensions,
+  renderFilteredImageBlob,
   type PhotoCropState,
   type PhotoFilterId,
+  type PhotoRotationDeg,
 } from '../utils/photoFilters';
 
 function generateSafeId(prefix: string): string {
@@ -168,6 +171,133 @@ async function fetchWithRetry(
   throw lastError || new Error('Network request failed after retries.');
 }
 
+let receptionPasscodeToken = '';
+
+export function setReceptionPasscodeToken(token: string): void {
+  receptionPasscodeToken = token.trim();
+}
+
+export function getReceptionPasscodeToken(): string {
+  return receptionPasscodeToken;
+}
+
+export async function fetchServerPasscodeStatus(): Promise<{
+  enabled: boolean;
+  configured: boolean;
+}> {
+  try {
+    const res = await fetch('/api/passcode/status');
+    if (!res.ok) return { enabled: false, configured: false };
+    const data = (await res.json()) as { enabled?: unknown; configured?: unknown };
+    return {
+      enabled: Boolean(data?.enabled),
+      configured: Boolean(data?.configured),
+    };
+  } catch {
+    return { enabled: false, configured: false };
+  }
+}
+
+export async function configureServerPasscode(params: {
+  adminUser: User;
+  enabled: boolean;
+  passcode?: string;
+}): Promise<{ enabled: boolean; configured: boolean }> {
+  const { adminUser, enabled, passcode = '' } = params;
+  const res = await fetchWithRetry(
+    '/api/passcode/configure',
+    (idToken) => ({
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${idToken}`,
+      },
+      body: JSON.stringify({ enabled, passcode }),
+    }),
+    adminUser,
+    { maxAttempts: 3, timeoutMs: 20_000 }
+  );
+  if (!res.ok) {
+    const errBody = (await res.json().catch(() => ({}))) as { error?: string };
+    throw new Error(errBody.error || 'Could not save reception passcode settings.');
+  }
+  const data = (await res.json()) as { enabled?: unknown; configured?: unknown };
+  return {
+    enabled: Boolean(data?.enabled),
+    configured: Boolean(data?.configured),
+  };
+}
+
+export async function verifyServerPasscode(params: {
+  user: User;
+  passcode: string;
+}): Promise<string> {
+  const { user, passcode } = params;
+  const res = await fetchWithRetry(
+    '/api/passcode/verify',
+    (idToken) => ({
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${idToken}`,
+      },
+      body: JSON.stringify({ passcode }),
+    }),
+    user,
+    { maxAttempts: 2, timeoutMs: 20_000 }
+  );
+  if (!res.ok) {
+    const errBody = (await res.json().catch(() => ({}))) as { error?: string };
+    throw new Error(errBody.error || 'Incorrect reception passcode.');
+  }
+  const data = (await res.json()) as { valid?: boolean; token?: string };
+  if (!data?.valid || !data?.token) {
+    throw new Error('Could not verify reception passcode.');
+  }
+  setReceptionPasscodeToken(data.token);
+  return data.token;
+}
+
+export function isHeicImageFile(file: File): boolean {
+  const mime = (file.type || '').toLowerCase();
+  if (
+    mime === 'image/heic' ||
+    mime === 'image/heif' ||
+    mime === 'image/heic-sequence' ||
+    mime === 'image/heif-sequence'
+  ) {
+    return true;
+  }
+  return /\.(heic|heif)$/i.test(file.name);
+}
+
+export async function normalizePhotoFileForBrowser(file: File, user: User): Promise<File> {
+  if (!isHeicImageFile(file)) return file;
+  const res = await fetchWithRetry(
+    '/api/convert/heic',
+    (idToken) => ({
+      method: 'POST',
+      headers: {
+        'Content-Type': file.type || 'image/heic',
+        Authorization: `Bearer ${idToken}`,
+      },
+      body: file,
+    }),
+    user,
+    { maxAttempts: 3, timeoutMs: 60_000 }
+  );
+  if (!res.ok) {
+    const errBody = (await res.json().catch(() => ({}))) as { error?: string };
+    throw new Error(errBody.error || 'Could not convert iPhone HEIC photograph.');
+  }
+  const jpegBlob = await res.blob();
+  const baseName = file.name.replace(/\.(heic|heif)$/i, '') || 'photo';
+  return new File([jpegBlob], `${baseName}.jpg`, {
+    type: 'image/jpeg',
+    lastModified: file.lastModified || Date.now(),
+  });
+}
+
 async function runFirestoreWithRetry<T>(fn: () => Promise<T>, maxAttempts = 4): Promise<T> {
   let lastErr: unknown;
   for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
@@ -286,6 +416,47 @@ export async function compressWeddingImage(
   return { dataUrl, width, height };
 }
 
+export async function renderGridThumbnailBlob(
+  file: File,
+  filterId: PhotoFilterId = 'original',
+  crop: PhotoCropState = DEFAULT_PHOTO_CROP,
+  filterIntensity = 1
+): Promise<Blob> {
+  const sourceImage = await decodeImageSource(file);
+  try {
+    const srcDims = getSourceDimensions(sourceImage);
+    const oriented = getOrientedDimensions(srcDims.width, srcDims.height, crop.rotation || 0);
+    const { sw, sh } = computeCropRect(oriented.width, oriented.height, crop);
+    const maxDimension = 900;
+    let targetWidth = Math.round(sw);
+    let targetHeight = Math.round(sh);
+
+    if (targetWidth > maxDimension || targetHeight > maxDimension) {
+      if (targetWidth >= targetHeight) {
+        targetHeight = Math.round((targetHeight * maxDimension) / targetWidth);
+        targetWidth = maxDimension;
+      } else {
+        targetWidth = Math.round((targetWidth * maxDimension) / targetHeight);
+        targetHeight = maxDimension;
+      }
+    }
+
+    const canvas = document.createElement('canvas');
+    canvas.width = Math.max(1, targetWidth);
+    canvas.height = Math.max(1, targetHeight);
+    const ctx = canvas.getContext('2d');
+    if (!ctx) {
+      throw new Error('Could not initialize thumbnail processor.');
+    }
+
+    const orientedSource = getOrientedSource(sourceImage, crop.rotation || 0);
+    drawFilteredSourceToCanvas(orientedSource, canvas, ctx, filterId, crop, filterIntensity);
+    return await canvasToJpegBlob(canvas, 0.82);
+  } finally {
+    closeDecodedSource(sourceImage);
+  }
+}
+
 async function uploadImageBlob(user: User, blob: Blob, fallbackError: string): Promise<string> {
   const response = await fetchWithRetry(
     '/api/uploads/binary',
@@ -294,6 +465,9 @@ async function uploadImageBlob(user: User, blob: Blob, fallbackError: string): P
       headers: {
         'Content-Type': blob.type || 'image/jpeg',
         Authorization: `Bearer ${idToken}`,
+        ...(receptionPasscodeToken
+          ? { 'X-Reception-Passcode-Token': receptionPasscodeToken }
+          : {}),
       },
       body: blob,
     }),
@@ -354,8 +528,12 @@ async function renderCaptionAnalysisDataUrl(
   }
 }
 
+export type CaptionAssistantTone = 'witty' | 'romantic' | 'candid';
+
 export interface PhotoSuggestionResult {
   caption: string;
+  captions: string[];
+  tone: CaptionAssistantTone;
   chapter: WeddingChapter;
   tags: string[];
 }
@@ -369,6 +547,7 @@ export async function suggestPhotoCaption(params: {
   chapter: WeddingChapter;
   albumTitle?: string;
   albumSubtitle?: string;
+  tone?: CaptionAssistantTone;
 }): Promise<PhotoSuggestionResult> {
   const {
     user,
@@ -379,6 +558,7 @@ export async function suggestPhotoCaption(params: {
     chapter,
     albumTitle,
     albumSubtitle,
+    tone = 'witty',
   } = params;
   const dataUrl = await renderCaptionAnalysisDataUrl(
     file,
@@ -399,6 +579,7 @@ export async function suggestPhotoCaption(params: {
         chapter,
         albumTitle,
         albumSubtitle,
+        tone,
       }),
     }),
     user,
@@ -412,12 +593,21 @@ export async function suggestPhotoCaption(params: {
 
   const result = (await response.json()) as {
     caption?: string;
+    captions?: unknown;
+    tone?: string;
     chapter?: string;
     tags?: unknown;
   };
-  if (!result.caption) {
+  const captionsRaw = Array.isArray(result.captions)
+    ? result.captions
+        .filter((c): c is string => typeof c === 'string' && Boolean(c.trim()))
+        .map((c) => c.trim().slice(0, FIELD_LIMITS.CAPTION_MAX))
+    : [];
+  const primaryCaption = (result.caption || captionsRaw[0] || '').trim().slice(0, FIELD_LIMITS.CAPTION_MAX);
+  if (!primaryCaption) {
     throw new Error('No caption suggestion was returned.');
   }
+  const captions = captionsRaw.length > 0 ? captionsRaw.slice(0, 3) : [primaryCaption];
 
   const validChapters: WeddingChapter[] = [
     'ceremony',
@@ -434,7 +624,9 @@ export async function suggestPhotoCaption(params: {
     : [];
 
   return {
-    caption: result.caption.slice(0, FIELD_LIMITS.CAPTION_MAX),
+    caption: primaryCaption,
+    captions,
+    tone: result.tone === 'romantic' || result.tone === 'candid' ? result.tone : 'witty',
     chapter: detectedChapter,
     tags,
   };
@@ -790,6 +982,16 @@ export async function uploadPhotoToAlbum(params: {
   onStage?.('Uploading...');
   const url = await uploadImageBlob(user, blob, 'Failed to upload photograph.');
 
+  let thumbnailUrl = '';
+  try {
+    const thumbBlob = await renderGridThumbnailBlob(file, filterId, crop, filterIntensity);
+    if (thumbBlob.size < blob.size * 0.85) {
+      thumbnailUrl = await uploadImageBlob(user, thumbBlob, 'Failed to upload grid thumbnail.');
+    }
+  } catch {
+    thumbnailUrl = '';
+  }
+
   let upscaledFields: {
     upscaledUrl?: string;
     upscaledWidth?: number;
@@ -830,6 +1032,7 @@ export async function uploadPhotoToAlbum(params: {
       setDoc(doc(db, 'photos', photoId), {
         albumId: ALBUM_ID,
         imageUrl: url,
+        ...(thumbnailUrl ? { thumbnailUrl } : {}),
         caption: clampString(caption, FIELD_LIMITS.CAPTION_MAX),
         chapter,
         uploaderUid: user.uid,
@@ -840,6 +1043,7 @@ export async function uploadPhotoToAlbum(params: {
         isFeatured: false,
         focalPosition,
         mediaType: 'photo',
+        filterId,
         ...upscaledFields,
         taggedNames: cleanTags,
         status: 'active',
@@ -887,6 +1091,9 @@ async function uploadVideoBinaryFile(
         headers: {
           'Content-Type': contentType,
           Authorization: `Bearer ${idToken}`,
+          ...(receptionPasscodeToken
+            ? { 'X-Reception-Passcode-Token': receptionPasscodeToken }
+            : {}),
         },
         body: file,
       }),
@@ -912,6 +1119,9 @@ async function uploadVideoBinaryFile(
         headers: {
           'Content-Type': 'application/json',
           Authorization: `Bearer ${initToken}`,
+          ...(receptionPasscodeToken
+            ? { 'X-Reception-Passcode-Token': receptionPasscodeToken }
+            : {}),
         },
         body: JSON.stringify({
           contentType,
@@ -1060,6 +1270,9 @@ export async function uploadVideoToAlbum(params: {
           headers: {
             'Content-Type': 'application/json',
             Authorization: `Bearer ${idToken}`,
+            ...(receptionPasscodeToken
+              ? { 'X-Reception-Passcode-Token': receptionPasscodeToken }
+              : {}),
           },
           body: JSON.stringify({ dataUrl: thumbnailDataUrl }),
         }),
@@ -1248,6 +1461,39 @@ export async function postPhotoComment(params: {
   }
 }
 
+export async function togglePhotoReaction(params: {
+  user: User;
+  photoId: string;
+  commentId?: string;
+  emojiKey: CommentReactionKey;
+  currentlyReacted: boolean;
+}): Promise<void> {
+  const { user, photoId, commentId = '', emojiKey, currentlyReacted } = params;
+  const targetKey = commentId || 'photo';
+  const reactionId = `${user.uid}_${targetKey}_${emojiKey}`;
+  const path = `photos/${photoId}/reactions/${reactionId}`;
+
+  try {
+    const ref = doc(db, 'photos', photoId, 'reactions', reactionId);
+    if (currentlyReacted) {
+      await deleteDoc(ref);
+    } else {
+      await setDoc(ref, {
+        photoId,
+        commentId,
+        emojiKey,
+        userUid: user.uid,
+        userName:
+          clampString(user.displayName || 'Wedding Guest', FIELD_LIMITS.NAME_MAX) ||
+          'Wedding Guest',
+        createdAt: serverTimestamp(),
+      });
+    }
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, path);
+  }
+}
+
 export async function togglePhotoFavorite(params: {
   user: User;
   photoId: string;
@@ -1310,8 +1556,9 @@ export async function updateAlbumSettings(params: {
   heroVideoUrl?: string;
   heroFocalPosition?: FocalPosition;
   passcodeEnabled: boolean;
-  passcodePlaintext: string;
-  existingPasscodeSha256: string;
+  passcodePlaintext?: string;
+  existingPasscodeSha256?: string;
+  publicReadEnabled?: boolean;
   activeTrackId?: string;
   seededHighlights: boolean;
 }): Promise<void> {
@@ -1323,8 +1570,9 @@ export async function updateAlbumSettings(params: {
     heroVideoUrl = '',
     heroFocalPosition = 'top',
     passcodeEnabled,
-    passcodePlaintext,
-    existingPasscodeSha256,
+    passcodePlaintext = '',
+    existingPasscodeSha256 = '',
+    publicReadEnabled = false,
     activeTrackId = '',
     seededHighlights,
   } = params;
@@ -1333,16 +1581,8 @@ export async function updateAlbumSettings(params: {
   const cleanSubtitle =
     clampString(subtitle, FIELD_LIMITS.SUBTITLE_MAX) || 'Villa Cortona · September 19, 2026';
 
-  let nextHash = existingPasscodeSha256;
-  if (!passcodeEnabled) {
-    nextHash = '';
-  } else if (passcodePlaintext.trim()) {
-    nextHash = await sha256Hex(passcodePlaintext);
-  }
-
-  if (passcodeEnabled && !nextHash) {
-    throw new Error('Please enter a reception passcode to enable passcode protection.');
-  }
+  // Server-side scrypt passcode verification replaces storing SHA-256 hashes in Firestore
+  const nextHash = passcodeEnabled && !passcodePlaintext.trim() ? existingPasscodeSha256 : '';
 
   const cleanActiveTrackId = /^[a-zA-Z0-9_-]{1,128}$/.test(activeTrackId.trim())
     ? activeTrackId.trim()
@@ -1360,6 +1600,7 @@ export async function updateAlbumSettings(params: {
         heroFocalPosition,
         passcodeEnabled,
         passcodeSha256: nextHash,
+        publicReadEnabled: Boolean(publicReadEnabled),
         activeTrackId: cleanActiveTrackId,
         seededHighlights,
         updatedAt: serverTimestamp(),
@@ -1388,6 +1629,7 @@ export async function updateAlbumHeroMedia(params: {
     passcodeEnabled: album.passcodeEnabled,
     passcodePlaintext: '',
     existingPasscodeSha256: album.passcodeSha256,
+    publicReadEnabled: Boolean(album.publicReadEnabled),
     activeTrackId: album.activeTrackId || '',
     seededHighlights: album.seededHighlights,
   });
@@ -1408,6 +1650,7 @@ export async function setAlbumActiveTrack(params: {
     passcodeEnabled: album.passcodeEnabled,
     passcodePlaintext: '',
     existingPasscodeSha256: album.passcodeSha256,
+    publicReadEnabled: Boolean(album.publicReadEnabled),
     activeTrackId: trackId,
     seededHighlights: album.seededHighlights,
   });
@@ -1610,7 +1853,12 @@ export async function fetchCommentsForPhoto(photoId: string): Promise<CommentRec
 
 export async function downloadSinglePhoto(
   photo: PhotoRecord,
-  preferOriginal = false
+  preferOriginal = false,
+  filterOptions?: {
+    filterId?: PhotoFilterId;
+    filterIntensity?: number;
+    rotationDeg?: PhotoRotationDeg;
+  }
 ): Promise<void> {
   const sourceUrl = preferOriginal ? photo.imageUrl : photo.upscaledUrl || photo.imageUrl;
   const url = sourceUrl.startsWith('/api/uploads/')
@@ -1620,8 +1868,37 @@ export async function downloadSinglePhoto(
   if (!response.ok) {
     throw new Error('Could not download media file.');
   }
-  const blob = await response.blob();
-  const objectUrl = URL.createObjectURL(blob);
+  const fetchedBlob = await response.blob();
+  const filterId = filterOptions?.filterId || 'original';
+  const filterIntensity = filterOptions?.filterIntensity ?? 1;
+  const rotationDeg = filterOptions?.rotationDeg || 0;
+  const hasFilterEdit =
+    photo.mediaType !== 'video' &&
+    ((filterId !== 'original' && filterIntensity > 0.01) || rotationDeg !== 0);
+
+  let outputBlob = fetchedBlob;
+  let filterSuffix = '';
+  if (hasFilterEdit) {
+    const localObjUrl = URL.createObjectURL(fetchedBlob);
+    try {
+      const rendered = await renderFilteredImageBlob(
+        localObjUrl,
+        filterId,
+        filterIntensity,
+        rotationDeg
+      );
+      if (rendered) {
+        outputBlob = rendered;
+        if (filterId !== 'original' && filterIntensity > 0.01) {
+          filterSuffix = `-${filterId.replace(/_/g, '-')}`;
+        }
+      }
+    } finally {
+      URL.revokeObjectURL(localObjUrl);
+    }
+  }
+
+  const objectUrl = URL.createObjectURL(outputBlob);
   const link = document.createElement('a');
   link.href = objectUrl;
   const safeSlug = (photo.caption || photo.chapter || 'wedding-moment')
@@ -1635,7 +1912,7 @@ export async function downloadSinglePhoto(
       ? urlExtMatch?.[1] || 'mp4'
       : 'jpg';
   const qualitySuffix = !preferOriginal && photo.upscaledUrl ? '-uhd' : '';
-  link.download = `${safeSlug || 'wedding-moment'}${qualitySuffix}.${ext}`;
+  link.download = `${safeSlug || 'wedding-moment'}${qualitySuffix}${filterSuffix}.${ext}`;
   document.body.appendChild(link);
   link.click();
   document.body.removeChild(link);
@@ -1742,8 +2019,9 @@ export async function approveRemovalRequest(params: {
   adminUser: User;
   request: RemovalRequestRecord;
   adminNote: string;
+  photo?: PhotoRecord;
 }): Promise<void> {
-  const { adminUser, request, adminNote } = params;
+  const { adminUser, request, adminNote, photo } = params;
   const path = `removalRequests/${request.id}`;
 
   try {
@@ -1761,6 +2039,12 @@ export async function approveRemovalRequest(params: {
   }
 
   await cleanupServerUpload(adminUser, request.photoImageUrl);
+  if (photo?.thumbnailUrl) {
+    await cleanupServerUpload(adminUser, photo.thumbnailUrl);
+  }
+  if (photo?.upscaledUrl) {
+    await cleanupServerUpload(adminUser, photo.upscaledUrl);
+  }
 }
 
 export async function declineRemovalRequest(params: {
@@ -1848,6 +2132,7 @@ export async function publishOfficialHighlights(adminUser: User): Promise<void> 
           : 'top',
       passcodeEnabled: Boolean(existingData?.passcodeEnabled || false),
       passcodeSha256: String(existingData?.passcodeSha256 || ''),
+      publicReadEnabled: Boolean(existingData?.publicReadEnabled || false),
       activeTrackId: String(existingData?.activeTrackId || ''),
       seededHighlights: true,
       updatedAt: serverTimestamp(),

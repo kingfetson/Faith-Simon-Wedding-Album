@@ -40,10 +40,7 @@ export function ReceptionWallModal({
   photos,
   onClose,
 }: ReceptionWallModalProps) {
-  const wallPhotos = useMemo(
-    () => photos.filter((p) => p.mediaType !== 'video'),
-    [photos]
-  );
+  const wallItems = useMemo(() => photos, [photos]);
 
   const [currentIndex, setCurrentIndex] = useState(0);
   const [paused, setPaused] = useState(false);
@@ -52,15 +49,20 @@ export function ReceptionWallModal({
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [qrDataUrl, setQrDataUrl] = useState('');
   const [justArrivedId, setJustArrivedId] = useState<string | null>(null);
-  const [outgoingPhoto, setOutgoingPhoto] = useState<PhotoRecord | null>(null);
+  const [outgoingItem, setOutgoingItem] = useState<PhotoRecord | null>(null);
 
   const containerRef = useRef<HTMLDivElement | null>(null);
+  const wallVideoRef = useRef<HTMLVideoElement | null>(null);
   const seenPhotoIdsRef = useRef<Set<string>>(new Set());
-  const prevWallPhotoRef = useRef<PhotoRecord | null>(null);
+  const prevWallItemRef = useRef<PhotoRecord | null>(null);
+
+  const activeItem = wallItems[currentIndex] || wallItems[0] || null;
+  const isActiveVideo = activeItem?.mediaType === 'video';
 
   const handleClose = useCallback(() => {
     setMusicEnabled(false);
     ambientAudio.stop('wall');
+    ambientAudio.setSuppressed('wall-video', false);
     if (document.fullscreenElement) {
       document.exitFullscreen?.().catch(() => {});
     }
@@ -71,11 +73,12 @@ export function ReceptionWallModal({
     if (!open) {
       setMusicEnabled(false);
       ambientAudio.stop('wall');
+      ambientAudio.setSuppressed('wall-video', false);
       setJustArrivedId(null);
       return;
     }
 
-    seenPhotoIdsRef.current = new Set(wallPhotos.map((p) => p.id));
+    seenPhotoIdsRef.current = new Set(wallItems.map((p) => p.id));
     setCurrentIndex(0);
     setPaused(false);
 
@@ -88,26 +91,26 @@ export function ReceptionWallModal({
       .catch(() => setQrDataUrl(''));
   }, [open]);
 
-  // Automatically showcase newly uploaded live photos as soon as they arrive
+  // Automatically showcase newly uploaded live photos & videos as soon as they arrive
   useEffect(() => {
-    if (!open || wallPhotos.length === 0) return;
+    if (!open || wallItems.length === 0) return;
 
     const currentKnown = seenPhotoIdsRef.current;
-    const newestUnseen = wallPhotos.find(
+    const newestUnseen = wallItems.find(
       (p) => !p.isPreviewOnly && !currentKnown.has(p.id)
     );
-    wallPhotos.forEach((p) => currentKnown.add(p.id));
+    wallItems.forEach((p) => currentKnown.add(p.id));
 
     if (newestUnseen) {
-      const idx = wallPhotos.findIndex((p) => p.id === newestUnseen.id);
+      const idx = wallItems.findIndex((p) => p.id === newestUnseen.id);
       if (idx !== -1) {
         setCurrentIndex(idx);
         setJustArrivedId(newestUnseen.id);
       }
-    } else if (currentIndex >= wallPhotos.length) {
+    } else if (currentIndex >= wallItems.length) {
       setCurrentIndex(0);
     }
-  }, [open, wallPhotos, currentIndex]);
+  }, [open, wallItems, currentIndex]);
 
   useEffect(() => {
     if (!justArrivedId) return;
@@ -115,13 +118,33 @@ export function ReceptionWallModal({
     return () => window.clearTimeout(t);
   }, [justArrivedId]);
 
+  // Auto-advance photos on interval; let videos finish playing via onEnded
   useEffect(() => {
-    if (!open || paused || wallPhotos.length <= 1) return;
+    if (!open || paused || wallItems.length <= 1 || isActiveVideo) return;
     const timer = window.setTimeout(() => {
-      setCurrentIndex((prev) => (prev + 1) % wallPhotos.length);
+      setCurrentIndex((prev) => (prev + 1) % wallItems.length);
     }, intervalMs);
     return () => window.clearTimeout(timer);
-  }, [open, paused, wallPhotos.length, intervalMs, currentIndex]);
+  }, [open, paused, wallItems.length, intervalMs, currentIndex, isActiveVideo]);
+
+  useEffect(() => {
+    if (!open || !isActiveVideo) return;
+    const vid = wallVideoRef.current;
+    if (!vid) return;
+    if (paused) {
+      vid.pause();
+    } else {
+      void vid.play().catch(() => {});
+    }
+  }, [open, isActiveVideo, paused, activeItem?.id]);
+
+  useEffect(() => {
+    const suppressForWallVideo = Boolean(open && isActiveVideo && !paused && musicEnabled);
+    ambientAudio.setSuppressed('wall-video', suppressForWallVideo);
+    return () => {
+      ambientAudio.setSuppressed('wall-video', false);
+    };
+  }, [open, isActiveVideo, paused, musicEnabled]);
 
   useEffect(() => {
     if (open && musicEnabled && !paused) {
@@ -148,33 +171,31 @@ export function ReceptionWallModal({
       } else if (e.key === ' ') {
         e.preventDefault();
         setPaused((p) => !p);
-      } else if (e.key === 'ArrowRight' && wallPhotos.length > 0) {
-        setCurrentIndex((prev) => (prev + 1) % wallPhotos.length);
-      } else if (e.key === 'ArrowLeft' && wallPhotos.length > 0) {
-        setCurrentIndex((prev) => (prev - 1 + wallPhotos.length) % wallPhotos.length);
+      } else if (e.key === 'ArrowRight' && wallItems.length > 0) {
+        setCurrentIndex((prev) => (prev + 1) % wallItems.length);
+      } else if (e.key === 'ArrowLeft' && wallItems.length > 0) {
+        setCurrentIndex((prev) => (prev - 1 + wallItems.length) % wallItems.length);
       }
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [open, wallPhotos.length, handleClose]);
-
-  const activePhoto = wallPhotos[currentIndex] || wallPhotos[0] || null;
+  }, [open, wallItems.length, handleClose]);
 
   useEffect(() => {
-    if (!open || !activePhoto) {
-      prevWallPhotoRef.current = activePhoto || null;
-      setOutgoingPhoto(null);
+    if (!open || !activeItem) {
+      prevWallItemRef.current = activeItem || null;
+      setOutgoingItem(null);
       return;
     }
-    const prev = prevWallPhotoRef.current;
-    if (prev && prev.id !== activePhoto.id) {
-      setOutgoingPhoto(prev);
-      const timer = window.setTimeout(() => setOutgoingPhoto(null), 900);
-      prevWallPhotoRef.current = activePhoto;
+    const prev = prevWallItemRef.current;
+    if (prev && prev.id !== activeItem.id) {
+      setOutgoingItem(prev);
+      const timer = window.setTimeout(() => setOutgoingItem(null), 900);
+      prevWallItemRef.current = activeItem;
       return () => window.clearTimeout(timer);
     }
-    prevWallPhotoRef.current = activePhoto;
-  }, [open, activePhoto?.id]);
+    prevWallItemRef.current = activeItem;
+  }, [open, activeItem?.id]);
 
   if (!open) return null;
 
@@ -204,18 +225,18 @@ export function ReceptionWallModal({
               <span className="font-medium text-white">{album.title}</span>
               <span aria-hidden="true">·</span>
               <span className="truncate">{album.subtitle}</span>
-              {wallPhotos.length > 0 && (
+              {wallItems.length > 0 && (
                 <>
                   <span aria-hidden="true">·</span>
                   <span className="tabular-nums">
-                    {currentIndex + 1} / {wallPhotos.length}
+                    {currentIndex + 1} / {wallItems.length}
                   </span>
                 </>
               )}
             </div>
-            {justArrivedId && activePhoto?.id === justArrivedId && (
+            {justArrivedId && activeItem?.id === justArrivedId && (
               <p className="text-xs font-medium text-[#74C69D] mt-1">
-                Just shared by {activePhoto.uploaderName}
+                Just shared by {activeItem.uploaderName}
               </p>
             )}
           </div>
@@ -304,39 +325,62 @@ export function ReceptionWallModal({
         </div>
       </div>
 
-      {/* Main Centered Stage with Cinematic Crossfade & Ken Burns Motion */}
+      {/* Main Centered Stage with Cinematic Crossfade, Video Support & Ken Burns Motion */}
       <div className="absolute inset-0 flex items-center justify-center p-4 sm:p-12 overflow-hidden">
-        {activePhoto ? (
+        {activeItem ? (
           <div className="relative w-full h-full flex items-center justify-center overflow-hidden">
-            {outgoingPhoto && (
+            {outgoingItem && (outgoingItem.mediaType !== 'video' || outgoingItem.thumbnailUrl) && (
               <div
-                key={`wall-out-${outgoingPhoto.id}`}
+                key={`wall-out-${outgoingItem.id}`}
                 aria-hidden="true"
-                className="absolute inset-0 flex items-center justify-center pointer-events-none opacity-0 transition-opacity duration-700"
+                className="absolute inset-0 flex items-center justify-center pointer-events-none animate-cinematic-fade-out"
               >
                 <img
-                  src={getBestMediaUrl(outgoingPhoto)}
+                  src={
+                    outgoingItem.mediaType === 'video'
+                      ? outgoingItem.thumbnailUrl || ''
+                      : getBestMediaUrl(outgoingItem)
+                  }
                   alt=""
                   className="max-h-full max-w-full object-contain rounded-lg"
                 />
               </div>
             )}
             <div
-              key={`wall-in-${activePhoto.id}`}
+              key={`wall-in-${activeItem.id}`}
               className="relative w-full h-full flex items-center justify-center animate-cinematic-fade"
             >
-              <div
-                className={`w-full h-full flex items-center justify-center ${
-                  currentIndex % 2 === 0 ? 'animate-ken-burns-a' : 'animate-ken-burns-b'
-                } ${paused ? 'animate-ken-burns-paused' : ''}`}
-              >
-                <ResilientImage
-                  src={getBestMediaUrl(activePhoto)}
-                  alt={activePhoto.caption || 'Reception photo wall moment'}
-                  fallbackTitle={activePhoto.caption}
+              {activeItem.mediaType === 'video' ? (
+                <video
+                  ref={wallVideoRef}
+                  key={`wall-vid-${activeItem.id}`}
+                  src={getBestMediaUrl(activeItem)}
+                  poster={activeItem.thumbnailUrl || undefined}
+                  autoPlay
+                  playsInline
+                  muted={!musicEnabled}
+                  loop={wallItems.length <= 1}
+                  onEnded={() => {
+                    if (!paused && wallItems.length > 1) {
+                      setCurrentIndex((prev) => (prev + 1) % wallItems.length);
+                    }
+                  }}
                   className="max-h-full max-w-full object-contain rounded-lg shadow-2xl"
                 />
-              </div>
+              ) : (
+                <div
+                  className={`w-full h-full flex items-center justify-center ${
+                    currentIndex % 2 === 0 ? 'animate-ken-burns-a' : 'animate-ken-burns-b'
+                  } ${paused ? 'animate-ken-burns-paused' : ''}`}
+                >
+                  <ResilientImage
+                    src={getBestMediaUrl(activeItem)}
+                    alt={activeItem.caption || 'Reception photo wall moment'}
+                    fallbackTitle={activeItem.caption}
+                    className="max-h-full max-w-full object-contain rounded-lg shadow-2xl"
+                  />
+                </div>
+              )}
             </div>
           </div>
         ) : (
@@ -352,16 +396,16 @@ export function ReceptionWallModal({
       {/* Bottom Scrim + QR Scan Card */}
       <div className="relative z-10 bg-gradient-to-t from-black/90 via-black/55 to-transparent px-6 pb-6 pt-14 flex flex-col sm:flex-row sm:items-end justify-between gap-6">
         <div className="max-w-2xl space-y-1.5">
-          {activePhoto && (
+          {activeItem && (
             <>
               <p className="text-xs text-white/80">
-                {CHAPTER_LABEL_MAP[activePhoto.chapter]} · Captured by {activePhoto.uploaderName}
-                {activePhoto.taggedNames && activePhoto.taggedNames.length > 0
-                  ? ` · Featuring ${activePhoto.taggedNames.join(', ')}`
+                {CHAPTER_LABEL_MAP[activeItem.chapter]} · Captured by {activeItem.uploaderName}
+                {activeItem.taggedNames && activeItem.taggedNames.length > 0
+                  ? ` · Featuring ${activeItem.taggedNames.join(', ')}`
                   : ''}
               </p>
               <p className="font-serif text-2xl sm:text-3xl text-white leading-snug text-balance">
-                {activePhoto.caption || 'Captured Live at the Celebration'}
+                {activeItem.caption || 'Captured Live at the Celebration'}
               </p>
             </>
           )}
