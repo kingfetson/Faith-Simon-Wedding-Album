@@ -67,6 +67,7 @@ import {
 } from '../types/album';
 import { ambientAudio } from '../utils/ambientAudio';
 import { ResilientImage } from './ResilientImage';
+import { ResilientVideo } from './ResilientVideo';
 
 export type HostConsoleTab = 'consent' | 'cohosts' | 'settings' | 'qr';
 
@@ -715,9 +716,12 @@ export function HostConsoleModal({
                         className="bg-[#FAF9F6] dark:bg-[#1C1C20] border border-[#E7E5E0] dark:border-[#27272A] rounded-xl p-4 flex flex-col sm:flex-row gap-4"
                       >
                         <div className="w-full sm:w-28 h-28 rounded-lg overflow-hidden bg-[#18181B] shrink-0">
-                          {/\.(mp4|webm|mov)$/i.test(req.photoImageUrl) ? (
-                            <video
+                          {photos.find((p) => p.id === req.photoId)?.mediaType === 'video' ||
+                          /\.(mp4|webm|mov)$/i.test(req.photoImageUrl) ? (
+                            <ResilientVideo
                               src={req.photoImageUrl}
+                              poster={photos.find((p) => p.id === req.photoId)?.thumbnailUrl || undefined}
+                              fallbackTitle={req.photoCaption || 'Requested video'}
                               preload="metadata"
                               muted
                               playsInline
@@ -1267,10 +1271,11 @@ export function HostConsoleModal({
 
                     {heroVideoUrl && (
                       <div className="rounded-xl overflow-hidden bg-black border border-[#E7E5E0] dark:border-[#27272A] h-48">
-                        <video
+                        <ResilientVideo
                           key={heroVideoUrl}
                           src={heroVideoUrl}
                           poster={coverImageUrl || undefined}
+                          fallbackTitle={title || 'Hero Wedding Video'}
                           controls
                           muted
                           loop
@@ -1300,9 +1305,10 @@ export function HostConsoleModal({
                                     : 'border-transparent opacity-80 hover:opacity-100'
                                 }`}
                               >
-                                <video
+                                <ResilientVideo
                                   src={bestVidUrl}
                                   poster={vid.thumbnailUrl || undefined}
+                                  fallbackTitle={vid.caption}
                                   preload="metadata"
                                   muted
                                   playsInline
@@ -1342,7 +1348,7 @@ export function HostConsoleModal({
                         Wedding Soundtrack (Full MP3 Music)
                       </h3>
                       <p className="text-xs text-[#52525B] dark:text-[#A1A1AA] mt-0.5">
-                        Upload full MP3 songs (up to 40 MB) to play across the site header, slideshows, and reception wall
+                        Upload full MP3 songs (up to 24 MB) to play across the site header, slideshows, and reception wall
                       </p>
                     </div>
                   </div>

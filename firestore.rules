@@ -216,6 +216,37 @@ service cloud.firestore {
         data.updatedAt is timestamp;
     }
 
+    function isValidMediaBlob(data) {
+      return data.keys().hasAll(['albumId', 'uploaderUid', 'mimeType', 'byteSize', 'chunkCount', 'inlineData', 'createdAt']) &&
+        data.keys().hasOnly(['albumId', 'uploaderUid', 'mimeType', 'byteSize', 'chunkCount', 'inlineData', 'createdAt']) &&
+        data.albumId is string && data.albumId == 'elena-marcus-2026' &&
+        isValidId(data.uploaderUid) &&
+        data.mimeType is string && data.mimeType.size() >= 3 && data.mimeType.size() <= 64 &&
+        (
+          data.mimeType.matches('^image/[a-zA-Z0-9.+\\-]+$') ||
+          data.mimeType.matches('^video/[a-zA-Z0-9.+\\-]+$') ||
+          data.mimeType.matches('^audio/[a-zA-Z0-9.+\\-]+$')
+        ) &&
+        data.byteSize is int && data.byteSize > 0 && data.byteSize <= 26214400 &&
+        data.chunkCount is int && data.chunkCount >= 0 && data.chunkCount <= 64 &&
+        data.inlineData is string && data.inlineData.size() <= 700000 &&
+        (
+          (data.chunkCount == 0 && data.inlineData.size() > 0) ||
+          (data.chunkCount > 0 && data.inlineData == '')
+        ) &&
+        data.createdAt is timestamp;
+    }
+
+    function isValidMediaChunk(data) {
+      return data.keys().hasAll(['mediaId', 'uploaderUid', 'index', 'data', 'createdAt']) &&
+        data.keys().hasOnly(['mediaId', 'uploaderUid', 'index', 'data', 'createdAt']) &&
+        isValidId(data.mediaId) &&
+        isValidId(data.uploaderUid) &&
+        data.index is int && data.index >= 0 && data.index < 64 &&
+        data.data is string && data.data.size() >= 1 && data.data.size() <= 760000 &&
+        data.createdAt is timestamp;
+    }
+
     // --- Collection Rules ---
 
     // 1. Albums metadata & seeding sentinel
@@ -337,66 +368,77 @@ service cloud.firestore {
       allow update: if isVerifiedUser() && isValidId(photoId) &&
         isValidPhoto(incoming()) &&
         incoming().albumId == existing().albumId &&
-        incoming().imageUrl == existing().imageUrl &&
         incoming().uploaderUid == existing().uploaderUid &&
         incoming().uploaderName == existing().uploaderName &&
         incoming().uploaderAvatar == existing().uploaderAvatar &&
-        incoming().width == existing().width &&
-        incoming().height == existing().height &&
         (!('mediaType' in existing()) || ('mediaType' in incoming() && incoming().mediaType == existing().mediaType)) &&
-        (!('thumbnailUrl' in existing()) || ('thumbnailUrl' in incoming() && incoming().thumbnailUrl == existing().thumbnailUrl)) &&
         incoming().createdAt == existing().createdAt &&
         incoming().updatedAt == request.time && (
-          // Action A (Admin Tier): Moderate photo metadata, featured status, framing, or removal status
-          (isAdmin() && incoming().diff(existing()).affectedKeys().hasOnly(['caption', 'chapter', 'isFeatured', 'focalPosition', 'status', 'activeRemovalRequestId', 'updatedAt'])) ||
-          // Action B (Guest Tier): Atomic comment counter increment paired with new comment
           (
-            incoming().diff(existing()).affectedKeys().hasOnly(['commentCount', 'lastCommentId', 'updatedAt']) &&
-            incoming().commentCount == existing().commentCount + 1 &&
-            isValidId(incoming().lastCommentId) &&
-            existsAfter(/databases/$(database)/documents/photos/$(photoId)/comments/$(incoming().lastCommentId))
-          ) ||
-          // Action C (Uploader Tier): Request removal consent from admin (atomic with removalRequest)
-          (
-            existing().uploaderUid == request.auth.uid &&
-            existing().status == 'active' &&
-            incoming().status == 'removal_requested' &&
-            incoming().diff(existing()).affectedKeys().hasOnly(['status', 'activeRemovalRequestId', 'updatedAt']) &&
-            isValidId(incoming().activeRemovalRequestId) &&
-            existsAfter(/databases/$(database)/documents/removalRequests/$(incoming().activeRemovalRequestId))
-          ) ||
-          // Action D1 (Guest Tier): Atomic favorite bookmark creation
-          (
-            incoming().diff(existing()).affectedKeys().hasOnly(['favoritesCount', 'updatedAt']) &&
-            !exists(/databases/$(database)/documents/favorites/$(request.auth.uid + '_' + photoId)) &&
-            existsAfter(/databases/$(database)/documents/favorites/$(request.auth.uid + '_' + photoId)) &&
-            (
-              ('favoritesCount' in existing() && incoming().favoritesCount == existing().favoritesCount + 1) ||
-              (!('favoritesCount' in existing()) && incoming().favoritesCount == 1)
+            incoming().imageUrl == existing().imageUrl &&
+            incoming().width == existing().width &&
+            incoming().height == existing().height &&
+            (!('thumbnailUrl' in existing()) || ('thumbnailUrl' in incoming() && incoming().thumbnailUrl == existing().thumbnailUrl)) && (
+              // Action A (Admin Tier): Moderate photo metadata, featured status, framing, or removal status
+              (isAdmin() && incoming().diff(existing()).affectedKeys().hasOnly(['caption', 'chapter', 'isFeatured', 'focalPosition', 'status', 'activeRemovalRequestId', 'updatedAt'])) ||
+              // Action B (Guest Tier): Atomic comment counter increment paired with new comment
+              (
+                incoming().diff(existing()).affectedKeys().hasOnly(['commentCount', 'lastCommentId', 'updatedAt']) &&
+                incoming().commentCount == existing().commentCount + 1 &&
+                isValidId(incoming().lastCommentId) &&
+                existsAfter(/databases/$(database)/documents/photos/$(photoId)/comments/$(incoming().lastCommentId))
+              ) ||
+              // Action C (Uploader Tier): Request removal consent from admin (atomic with removalRequest)
+              (
+                existing().uploaderUid == request.auth.uid &&
+                existing().status == 'active' &&
+                incoming().status == 'removal_requested' &&
+                incoming().diff(existing()).affectedKeys().hasOnly(['status', 'activeRemovalRequestId', 'updatedAt']) &&
+                isValidId(incoming().activeRemovalRequestId) &&
+                existsAfter(/databases/$(database)/documents/removalRequests/$(incoming().activeRemovalRequestId))
+              ) ||
+              // Action D1 (Guest Tier): Atomic favorite bookmark creation
+              (
+                incoming().diff(existing()).affectedKeys().hasOnly(['favoritesCount', 'updatedAt']) &&
+                !exists(/databases/$(database)/documents/favorites/$(request.auth.uid + '_' + photoId)) &&
+                existsAfter(/databases/$(database)/documents/favorites/$(request.auth.uid + '_' + photoId)) &&
+                (
+                  ('favoritesCount' in existing() && incoming().favoritesCount == existing().favoritesCount + 1) ||
+                  (!('favoritesCount' in existing()) && incoming().favoritesCount == 1)
+                )
+              ) ||
+              // Action D2 (Guest Tier): Atomic favorite bookmark removal
+              (
+                incoming().diff(existing()).affectedKeys().hasOnly(['favoritesCount', 'updatedAt']) &&
+                exists(/databases/$(database)/documents/favorites/$(request.auth.uid + '_' + photoId)) &&
+                !existsAfter(/databases/$(database)/documents/favorites/$(request.auth.uid + '_' + photoId)) &&
+                'favoritesCount' in existing() &&
+                existing().favoritesCount > 0 &&
+                incoming().favoritesCount == existing().favoritesCount - 1
+              ) ||
+              // Action E (Guest Tier): Update tagged guests on a wedding moment
+              (
+                incoming().diff(existing()).affectedKeys().hasOnly(['taggedNames', 'updatedAt'])
+              ) ||
+              // Action F (Uploader or Admin Tier): Adjust home grid focal framing (top / center / bottom)
+              (
+                (isAdmin() || existing().uploaderUid == request.auth.uid) &&
+                incoming().diff(existing()).affectedKeys().hasOnly(['focalPosition', 'updatedAt'])
+              ) ||
+              // Action G (Uploader or Admin Tier): Attach upscaled highest-quality photo or video asset
+              (
+                (isAdmin() || existing().uploaderUid == request.auth.uid) &&
+                incoming().diff(existing()).affectedKeys().hasOnly(['upscaledUrl', 'upscaledWidth', 'upscaledHeight', 'qualityTier', 'updatedAt'])
+              )
             )
           ) ||
-          // Action D2 (Guest Tier): Atomic favorite bookmark removal
-          (
-            incoming().diff(existing()).affectedKeys().hasOnly(['favoritesCount', 'updatedAt']) &&
-            exists(/databases/$(database)/documents/favorites/$(request.auth.uid + '_' + photoId)) &&
-            !existsAfter(/databases/$(database)/documents/favorites/$(request.auth.uid + '_' + photoId)) &&
-            'favoritesCount' in existing() &&
-            existing().favoritesCount > 0 &&
-            incoming().favoritesCount == existing().favoritesCount - 1
-          ) ||
-          // Action E (Guest Tier): Update tagged guests on a wedding moment
-          (
-            incoming().diff(existing()).affectedKeys().hasOnly(['taggedNames', 'updatedAt'])
-          ) ||
-          // Action F (Uploader or Admin Tier): Adjust home grid focal framing (top / center / bottom)
+          // Action H (Uploader or Admin Tier): Restore missing media asset in-place with persistent storage
           (
             (isAdmin() || existing().uploaderUid == request.auth.uid) &&
-            incoming().diff(existing()).affectedKeys().hasOnly(['focalPosition', 'updatedAt'])
-          ) ||
-          // Action G (Uploader or Admin Tier): Attach upscaled highest-quality photo or video asset
-          (
-            (isAdmin() || existing().uploaderUid == request.auth.uid) &&
-            incoming().diff(existing()).affectedKeys().hasOnly(['upscaledUrl', 'upscaledWidth', 'upscaledHeight', 'qualityTier', 'updatedAt'])
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'imageUrl', 'thumbnailUrl', 'width', 'height', 'durationSeconds',
+              'upscaledUrl', 'upscaledWidth', 'upscaledHeight', 'qualityTier', 'updatedAt'
+            ])
           )
         );
 
@@ -569,6 +611,51 @@ service cloud.firestore {
         incoming().createdAt == request.time;
       allow update: if false;
       allow delete: if isAdmin() && isValidId(wishId);
+    }
+
+    // 8. Persistent Media Blobs & Chunks (survives container restarts & republishes)
+    match /mediaBlobs/{mediaId} {
+      allow get: if isValidId(mediaId) && (
+        (isSignedIn() && (isAdmin() || existing().albumId == 'elena-marcus-2026')) ||
+        (existing().albumId == 'elena-marcus-2026' && isPublicReadEnabled())
+      );
+      allow list: if false;
+
+      allow create: if isVerifiedUser() && isValidId(mediaId) &&
+        isValidMediaBlob(incoming()) &&
+        incoming().uploaderUid == request.auth.uid &&
+        incoming().createdAt == request.time;
+
+      allow update: if false;
+      allow delete: if isValidId(mediaId) && (
+        isAdmin() ||
+        (isVerifiedUser() && existing().uploaderUid == request.auth.uid)
+      );
+
+      match /chunks/{chunkId} {
+        allow get: if isValidId(mediaId) && isValidId(chunkId) &&
+          get(/databases/$(database)/documents/mediaBlobs/$(mediaId)).data.albumId == 'elena-marcus-2026' &&
+          (isSignedIn() || isPublicReadEnabled());
+        allow list: if isValidId(mediaId) &&
+          get(/databases/$(database)/documents/mediaBlobs/$(mediaId)).data.albumId == 'elena-marcus-2026' &&
+          (isSignedIn() || isPublicReadEnabled());
+
+        allow create: if isVerifiedUser() && isValidId(mediaId) && isValidId(chunkId) &&
+          isValidMediaChunk(incoming()) &&
+          incoming().mediaId == mediaId &&
+          incoming().uploaderUid == request.auth.uid &&
+          incoming().createdAt == request.time &&
+          chunkId == 'c_' + string(incoming().index) &&
+          exists(/databases/$(database)/documents/mediaBlobs/$(mediaId)) &&
+          get(/databases/$(database)/documents/mediaBlobs/$(mediaId)).data.uploaderUid == request.auth.uid &&
+          incoming().index < get(/databases/$(database)/documents/mediaBlobs/$(mediaId)).data.chunkCount;
+
+        allow update: if false;
+        allow delete: if isValidId(mediaId) && isValidId(chunkId) && (
+          isAdmin() ||
+          (isVerifiedUser() && existing().uploaderUid == request.auth.uid)
+        );
+      }
     }
   }
 }

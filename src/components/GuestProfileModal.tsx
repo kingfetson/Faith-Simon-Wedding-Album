@@ -13,6 +13,7 @@ import {
 import { downloadPhotosAsZip } from '../services/albumService';
 import { CHAPTER_LABEL_MAP, getBestMediaUrl, type PhotoRecord } from '../types/album';
 import { ResilientImage } from './ResilientImage';
+import { ResilientVideo } from './ResilientVideo';
 
 export interface ProfileTarget {
   uid: string;
@@ -380,9 +381,10 @@ export function GuestProfileModal({
                   <div className="relative aspect-[4/3] w-full rounded-xl overflow-hidden bg-[#F2EFE9] dark:bg-[#1C1C20] border border-[#E7E5E0] dark:border-[#27272A]">
                     {photo.mediaType === 'video' ? (
                       <>
-                        <video
+                        <ResilientVideo
                           src={getBestMediaUrl(photo)}
                           poster={photo.thumbnailUrl || undefined}
+                          fallbackTitle={photo.caption}
                           preload="metadata"
                           muted
                           playsInline

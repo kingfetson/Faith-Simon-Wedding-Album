@@ -8,6 +8,7 @@ import {
   query,
 } from 'firebase/firestore';
 import {
+  AlertTriangle,
   ChevronLeft,
   ChevronRight,
   Clock,
@@ -30,6 +31,7 @@ import {
   Sparkles,
   Star,
   Trash2,
+  Upload,
   Users,
   Volume2,
   VolumeX,
@@ -42,7 +44,9 @@ import {
   approveRemovalRequest,
   declineRemovalRequest,
   downloadSinglePhoto,
+  formatFriendlyError,
   postPhotoComment,
+  restorePhotoMediaInPlace,
   submitRemovalRequest,
   togglePhotoFeatured,
   togglePhotoReaction,
@@ -74,6 +78,7 @@ import {
   type PhotoFilterId,
 } from '../utils/photoFilters';
 import { ResilientImage } from './ResilientImage';
+import { ResilientVideo } from './ResilientVideo';
 
 interface LightboxModalProps {
   photo: PhotoRecord | null;
@@ -146,6 +151,11 @@ export function LightboxModal({
   const [qualityView, setQualityView] = useState<'best' | 'original'>('best');
   const [tagInput, setTagInput] = useState('');
   const [savingTags, setSavingTags] = useState(false);
+  const [mediaFailed, setMediaFailed] = useState(false);
+  const [restoringMedia, setRestoringMedia] = useState(false);
+  const [restoreProgress, setRestoreProgress] = useState(0);
+  const [restoreStage, setRestoreStage] = useState('');
+  const restoreInputRef = useRef<HTMLInputElement | null>(null);
 
   const [slideshowActive, setSlideshowActive] = useState(false);
   const [slideshowPaused, setSlideshowPaused] = useState(false);
@@ -305,6 +315,10 @@ export function LightboxModal({
     setRotationDeg(0);
     setComparingOriginal(false);
     setOpenReactionMenuCommentId(null);
+    setMediaFailed(false);
+    setRestoringMedia(false);
+    setRestoreProgress(0);
+    setRestoreStage('');
   }, [photoId]);
 
   useEffect(() => {
@@ -717,6 +731,30 @@ export function LightboxModal({
     }
   };
 
+  const handleRestoreFileSelected = async (file?: File) => {
+    if (!file || !user || isPreviewOnly || restoringMedia || (!isAdmin && !isUploader)) return;
+    setRestoringMedia(true);
+    setRestoreProgress(5);
+    setRestoreStage('Preparing media...');
+    setActionError('');
+    try {
+      await restorePhotoMediaInPlace({
+        user,
+        photo,
+        file,
+        onProgress: (pct) => setRestoreProgress(pct),
+        onStage: (stage) => setRestoreStage(stage),
+      });
+      setMediaFailed(false);
+    } catch (err) {
+      setActionError(formatFriendlyError(err, 'Unable to restore media file.'));
+    } finally {
+      setRestoringMedia(false);
+      setRestoreProgress(0);
+      setRestoreStage('');
+    }
+  };
+
   const handleCommentSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!user || isPreviewOnly || !commentBody.trim() || postingComment) return;
@@ -875,11 +913,12 @@ export function LightboxModal({
           }`}
         >
           {photo.mediaType === 'video' ? (
-            <video
+            <ResilientVideo
               ref={videoRef}
-              key={`${photo.id}-${showingOriginal ? 'orig' : 'best'}`}
+              key={`${photo.id}-${showingOriginal ? 'orig' : 'best'}-${activeMediaUrl}`}
               src={activeMediaUrl}
               poster={photo.thumbnailUrl || undefined}
+              fallbackTitle={photo.caption}
               controls
               autoPlay
               loop={slideshowActive && photos.length > 1 ? false : videoLooping}
@@ -888,6 +927,7 @@ export function LightboxModal({
                   goNext();
                 }
               }}
+              onErrorStateChange={setMediaFailed}
               playsInline
               className="max-h-full max-w-full object-contain"
             />
@@ -899,17 +939,17 @@ export function LightboxModal({
                   aria-hidden="true"
                   className="absolute inset-0 flex items-center justify-center pointer-events-none animate-cinematic-fade-out"
                 >
-                  <img
+                  <ResilientImage
                     src={outgoingSlide.url}
                     alt=""
-                    referrerPolicy="no-referrer"
+                    silentError
                     className="max-h-full max-w-full object-contain select-none"
                   />
                   {showFilteredLayer && (
-                    <img
+                    <ResilientImage
                       src={outgoingSlide.url}
                       alt=""
-                      referrerPolicy="no-referrer"
+                      silentError
                       className={`pointer-events-none absolute inset-0 m-auto max-h-full max-w-full object-contain select-none ${activeFilterPreset.previewClass} ${filterOpacityClass}`}
                     />
                   )}
@@ -934,14 +974,14 @@ export function LightboxModal({
                     src={activeMediaUrl}
                     alt={photo.caption || 'Wedding moment'}
                     fallbackTitle={photo.caption}
+                    onErrorStateChange={setMediaFailed}
                     className={`object-contain select-none transition-transform duration-300 ease-out ${imageOrientationClass}`}
                   />
                   {showFilteredLayer && (
-                    <img
+                    <ResilientImage
                       src={activeMediaUrl}
                       alt=""
-                      aria-hidden="true"
-                      referrerPolicy="no-referrer"
+                      silentError
                       className={`pointer-events-none absolute inset-0 m-auto object-contain select-none transition-all duration-300 ease-out ${imageOrientationClass} ${activeFilterPreset.previewClass} ${filterOpacityClass}`}
                     />
                   )}
@@ -1341,10 +1381,10 @@ export function LightboxModal({
                             : 'border border-white/20 group-hover:border-white/60'
                         }`}
                       >
-                        <img
+                        <ResilientImage
                           src={activeMediaUrl}
                           alt=""
-                          referrerPolicy="no-referrer"
+                          silentError
                           className={`w-full h-full object-cover ${preset.previewClass}`}
                         />
                       </span>
@@ -1625,6 +1665,63 @@ export function LightboxModal({
 
             {/* Real-Time Comments, Framing & Guest Tagging */}
             <div className="flex-1 overflow-y-auto px-6 py-4 space-y-5">
+              {mediaFailed && !isPreviewOnly && photo.imageUrl.startsWith('/api/uploads/') && (
+                <div className="rounded-xl border border-[#F59E0B]/40 bg-[#FFFBEB] dark:bg-[#451A03]/40 p-4 space-y-2.5">
+                  <div className="flex items-start gap-2.5">
+                    <AlertTriangle
+                      className="w-4 h-4 text-[#B45309] dark:text-[#FCD34D] shrink-0 mt-0.5"
+                      aria-hidden="true"
+                    />
+                    <div className="min-w-0 space-y-1">
+                      <p className="text-xs font-semibold text-[#92400E] dark:text-[#FDE68A]">
+                        Media file missing after republish
+                      </p>
+                      <p className="text-[11px] leading-relaxed text-[#78350F] dark:text-[#FDE68A]/85">
+                        {photo.mediaType === 'video'
+                          ? 'This video was uploaded before permanent cloud storage was enabled. Re-upload the clip here to restore playback while preserving its likes and comments.'
+                          : 'This photograph was uploaded before permanent cloud storage was enabled. Re-upload the image here to restore it while preserving its likes and comments.'}
+                      </p>
+                    </div>
+                  </div>
+
+                  {user && (isAdmin || isUploader) ? (
+                    <div className="pt-0.5">
+                      <input
+                        ref={restoreInputRef}
+                        type="file"
+                        accept={
+                          photo.mediaType === 'video'
+                            ? 'video/mp4,video/webm,video/quicktime,.mp4,.m4v,.webm,.mov'
+                            : 'image/jpeg,image/png,image/webp,image/heic,image/heif,.heic,.heif'
+                        }
+                        onChange={(e) => {
+                          void handleRestoreFileSelected(e.target.files?.[0]);
+                          e.target.value = '';
+                        }}
+                        className="hidden"
+                      />
+                      <button
+                        type="button"
+                        disabled={restoringMedia}
+                        onClick={() => restoreInputRef.current?.click()}
+                        className="h-9 px-3.5 rounded-lg bg-[#1B4332] dark:bg-[#2D6A4F] text-white hover:bg-[#143326] dark:hover:bg-[#245740] text-xs font-medium inline-flex items-center gap-1.5 disabled:opacity-60 transition-colors tabular-nums"
+                      >
+                        <Upload className="w-3.5 h-3.5" aria-hidden="true" />
+                        {restoringMedia
+                          ? `${restoreStage || 'Restoring...'} ${restoreProgress > 0 ? `${restoreProgress}%` : ''}`
+                          : photo.mediaType === 'video'
+                            ? 'Restore Video File'
+                            : 'Restore Photo File'}
+                      </button>
+                    </div>
+                  ) : (
+                    <p className="text-[11px] text-[#78350F]/90 dark:text-[#FDE68A]/75">
+                      Sign in as the uploader or host admin to restore this file in place.
+                    </p>
+                  )}
+                </div>
+              )}
+
               {!isPreviewOnly && (isAdmin || isUploader) && (
                 <div className="pb-4 border-b border-[#F2EFE9] dark:border-[#27272A] space-y-2">
                   <div className="flex items-center justify-between gap-2">

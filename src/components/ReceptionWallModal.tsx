@@ -20,6 +20,7 @@ import {
 import { ambientAudio } from '../utils/ambientAudio';
 import { MonogramCrest } from './MonogramCrest';
 import { ResilientImage } from './ResilientImage';
+import { ResilientVideo } from './ResilientVideo';
 
 interface ReceptionWallModalProps {
   open: boolean;
@@ -335,13 +336,14 @@ export function ReceptionWallModal({
                 aria-hidden="true"
                 className="absolute inset-0 flex items-center justify-center pointer-events-none animate-cinematic-fade-out"
               >
-                <img
+                <ResilientImage
                   src={
                     outgoingItem.mediaType === 'video'
                       ? outgoingItem.thumbnailUrl || ''
                       : getBestMediaUrl(outgoingItem)
                   }
                   alt=""
+                  silentError
                   className="max-h-full max-w-full object-contain rounded-lg"
                 />
               </div>
@@ -351,11 +353,12 @@ export function ReceptionWallModal({
               className="relative w-full h-full flex items-center justify-center animate-cinematic-fade"
             >
               {activeItem.mediaType === 'video' ? (
-                <video
+                <ResilientVideo
                   ref={wallVideoRef}
                   key={`wall-vid-${activeItem.id}`}
                   src={getBestMediaUrl(activeItem)}
                   poster={activeItem.thumbnailUrl || undefined}
+                  fallbackTitle={activeItem.caption}
                   autoPlay
                   playsInline
                   muted={!musicEnabled}

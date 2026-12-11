@@ -64,6 +64,7 @@ import { OfflineIndicator } from './components/OfflineIndicator';
 import { PWAInstallButton } from './components/PWAInstallButton';
 import { ReceptionWallModal } from './components/ReceptionWallModal';
 import { ResilientImage } from './components/ResilientImage';
+import { ResilientVideo } from './components/ResilientVideo';
 import {
   RomanticConfetti,
   type CelebrationBurst,
@@ -270,6 +271,8 @@ export default function App() {
   const [heroVideoPlaying, setHeroVideoPlaying] = useState(true);
   const [heroVideoMuted, setHeroVideoMuted] = useState(true);
   const [heroVideoLoop, setHeroVideoLoop] = useState(true);
+  const [heroVideoFailed, setHeroVideoFailed] = useState(false);
+  const [brokenVideoIds, setBrokenVideoIds] = useState<Set<string>>(() => new Set());
 
   // Guestbook Wish composer state
   const [wishRelationship, setWishRelationship] = useState('');
@@ -1322,11 +1325,12 @@ export default function App() {
                     <div className="relative h-[360px] sm:h-[440px] lg:h-[520px] rounded-2xl overflow-hidden border border-[#E7E5E0] dark:border-[#27272A] bg-[#E6E2D8] dark:bg-[#1C1C20]">
                       {showHeroVideo ? (
                         <>
-                          <video
+                          <ResilientVideo
                             ref={heroVideoRef}
                             key={album.heroVideoUrl}
                             src={album.heroVideoUrl}
                             poster={album.coverImageUrl || undefined}
+                            fallbackTitle={album.title}
                             autoPlay
                             muted={heroVideoMuted}
                             loop={heroVideoLoop}
@@ -1334,10 +1338,12 @@ export default function App() {
                             onPlay={() => setHeroVideoPlaying(true)}
                             onPause={() => setHeroVideoPlaying(false)}
                             onEnded={() => setHeroVideoPlaying(false)}
+                            onErrorStateChange={setHeroVideoFailed}
                             className={`w-full h-full object-cover ${heroFocalClass}`}
                           />
 
                           {/* Hero Video Playback Controls */}
+                          {!heroVideoFailed && (
                           <div className="absolute bottom-0 inset-x-0 bg-gradient-to-t from-black/80 via-black/35 to-transparent px-4 py-4 flex flex-wrap items-center justify-between gap-2">
                             <div className="flex flex-wrap items-center gap-2">
                               <button
@@ -1405,6 +1411,7 @@ export default function App() {
                               </button>
                             </div>
                           </div>
+                          )}
                         </>
                       ) : (
                         <ResilientImage
@@ -2026,11 +2033,11 @@ export default function App() {
                             />
                             {activeGalleryPreviewPreset && activeGalleryPreviewPreset.previewClass && (
                               <>
-                                <img
+                                <ResilientImage
                                   src={getGridThumbnailUrl(photo)}
                                   alt=""
-                                  aria-hidden="true"
-                                  referrerPolicy="no-referrer"
+                                  silentError
+                                  eager={idx < 4}
                                   className={`pointer-events-none absolute inset-0 w-full h-full object-cover ${getFocalObjectClass(photo.focalPosition)} transition-transform duration-300 group-hover:scale-[1.03] ${activeGalleryPreviewPreset.previewClass}`}
                                 />
                                 {activeGalleryPreviewPreset.vignetteClass && (
@@ -2391,19 +2398,32 @@ export default function App() {
                         }}
                         className="w-full h-full block text-left focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#1B4332]"
                       >
-                        <video
+                        <ResilientVideo
                           src={getBestMediaUrl(video)}
                           poster={video.thumbnailUrl || undefined}
+                          fallbackTitle={video.caption}
                           preload="metadata"
                           muted
                           playsInline
+                          onErrorStateChange={(failed) => {
+                            setBrokenVideoIds((prev) => {
+                              const already = prev.has(video.id);
+                              if (failed === already) return prev;
+                              const next = new Set(prev);
+                              if (failed) next.add(video.id);
+                              else next.delete(video.id);
+                              return next;
+                            });
+                          }}
                           className={`w-full h-full object-cover ${getFocalObjectClass(video.focalPosition)}`}
                         />
-                        <div className="absolute inset-0 bg-black/25 group-hover:bg-black/40 transition-colors flex items-center justify-center">
-                          <span className="w-12 h-12 rounded-full bg-white/95 text-[#18181B] flex items-center justify-center shadow-md group-hover:scale-105 transition-transform">
-                            <Play className="w-5 h-5 fill-current ml-0.5" aria-hidden="true" />
-                          </span>
-                        </div>
+                        {!brokenVideoIds.has(video.id) && (
+                          <div className="absolute inset-0 bg-black/25 group-hover:bg-black/40 transition-colors flex items-center justify-center">
+                            <span className="w-12 h-12 rounded-full bg-white/95 text-[#18181B] flex items-center justify-center shadow-md group-hover:scale-105 transition-transform">
+                              <Play className="w-5 h-5 fill-current ml-0.5" aria-hidden="true" />
+                            </span>
+                          </div>
+                        )}
                         <span className="absolute bottom-2.5 left-2.5 px-2 py-0.5 rounded bg-black/75 text-white text-[11px] font-medium tabular-nums">
                           {formatDuration(video.durationSeconds)}
                           {getQualityBadgeLabel(video) ? ` · ${getQualityBadgeLabel(video)}` : ''}

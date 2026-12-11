@@ -661,6 +661,90 @@
         }
       },
       "required": ["albumId", "title", "artist", "audioUrl", "durationSeconds", "uploadedByUid", "createdAt"]
+    },
+    "MediaBlob": {
+      "title": "MediaBlob",
+      "description": "Persistent binary media manifest stored in Firestore so photos, thumbnails, videos, and audio survive server republishes.",
+      "type": "object",
+      "properties": {
+        "albumId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64,
+          "pattern": "^elena-marcus-2026$",
+          "description": "Target album identifier."
+        },
+        "uploaderUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Firebase Auth UID of the uploader."
+        },
+        "mimeType": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 64,
+          "description": "MIME type of the stored image, video, or audio asset."
+        },
+        "byteSize": {
+          "type": "integer",
+          "description": "Total raw binary byte length of the media asset."
+        },
+        "chunkCount": {
+          "type": "integer",
+          "description": "Number of chunks in the chunks subcollection (0 when stored inline)."
+        },
+        "inlineData": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 700000,
+          "description": "Base64-encoded payload for compact thumbnails and photos under 460 KB."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the media blob was created."
+        }
+      },
+      "required": ["albumId", "uploaderUid", "mimeType", "byteSize", "chunkCount", "inlineData", "createdAt"]
+    },
+    "MediaChunk": {
+      "title": "MediaChunk",
+      "description": "Base64-encoded binary slice (up to 512 KiB raw bytes) of a persistent wedding photo, video, or audio asset.",
+      "type": "object",
+      "properties": {
+        "mediaId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Parent MediaBlob document ID."
+        },
+        "uploaderUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Firebase Auth UID of the uploader."
+        },
+        "index": {
+          "type": "integer",
+          "description": "Zero-based sequential chunk index."
+        },
+        "data": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 760000,
+          "description": "Base64-encoded slice bytes."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the chunk was written."
+        }
+      },
+      "required": ["mediaId", "uploaderUid", "index", "data", "createdAt"]
     }
   },
   "firestore": {
@@ -703,6 +787,14 @@
     "/wishes/{wishId}": {
       "schema": { "$ref": "#/entities/GuestbookWish" },
       "description": "Written guestbook wishes and toasts for the couple."
+    },
+    "/mediaBlobs/{mediaId}": {
+      "schema": { "$ref": "#/entities/MediaBlob" },
+      "description": "Persistent media manifests surviving server restarts and republishes."
+    },
+    "/mediaBlobs/{mediaId}/chunks/{chunkId}": {
+      "schema": { "$ref": "#/entities/MediaChunk" },
+      "description": "Chunked base64 payloads for high-resolution photos, video clips, and audio tracks."
     }
   }
 }

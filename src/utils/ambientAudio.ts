@@ -2,6 +2,8 @@
 // plays host-uploaded full MP3 audio tracks via HTMLAudioElement OR
 // built-in multi-track Web Audio wedding melodies with volume, mute, seek, and video auto-ducking.
 
+import { isPersistentMediaUri, resolveMediaObjectUrl } from './mediaStore';
+
 export type RomanticTrackId = 'golden_aisle' | 'candlelight_waltz' | 'moonlit_vows';
 export type AudioSource = 'header' | 'lightbox' | 'wall' | 'slideshow';
 
@@ -463,25 +465,48 @@ class AmbientAudioPlayer {
 
       const audio = this.ensureHtmlAudio();
       if (audio) {
-        if (this.loadedAudioUrl !== customTrack.audioUrl) {
-          this.loadedAudioUrl = customTrack.audioUrl;
+        const trackUri = customTrack.audioUrl;
+        if (this.loadedAudioUrl !== trackUri) {
+          this.loadedAudioUrl = trackUri;
           this.currentTimeSec = 0;
           this.durationSec = customTrack.durationSeconds || 0;
           this.audioError = '';
-          audio.src = customTrack.audioUrl;
-          audio.load();
+
+          if (isPersistentMediaUri(trackUri)) {
+            void resolveMediaObjectUrl(trackUri)
+              .then((resolved) => {
+                if (this.loadedAudioUrl !== trackUri || !this.htmlAudio) return;
+                this.htmlAudio.src = resolved;
+                this.htmlAudio.load();
+                const stillPlay =
+                  this.activeSources.size > 0 && !this.muted && this.suppressionKeys.size === 0;
+                if (stillPlay) {
+                  void this.htmlAudio.play().catch(() => {});
+                }
+              })
+              .catch(() => {
+                if (this.loadedAudioUrl !== trackUri) return;
+                this.audioError = 'Could not load this MP3 audio file.';
+                this.emit();
+              });
+          } else {
+            audio.src = trackUri;
+            audio.load();
+          }
         }
         audio.volume = this.muted ? 0 : Math.min(1, Math.max(0, Math.pow(this.volume, 1.1)));
-        if (shouldPlay) {
-          void audio.play().catch((err: unknown) => {
-            const name = (err as { name?: string } | null)?.name;
-            if (name !== 'AbortError' && name !== 'NotAllowedError') {
-              this.audioError = 'Could not start MP3 playback.';
-              this.emit();
-            }
-          });
-        } else {
-          audio.pause();
+        if (!isPersistentMediaUri(trackUri) || audio.src) {
+          if (shouldPlay) {
+            void audio.play().catch((err: unknown) => {
+              const name = (err as { name?: string } | null)?.name;
+              if (name !== 'AbortError' && name !== 'NotAllowedError') {
+                this.audioError = 'Could not start MP3 playback.';
+                this.emit();
+              }
+            });
+          } else {
+            audio.pause();
+          }
         }
       }
     } else {

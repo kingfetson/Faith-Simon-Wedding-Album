@@ -1226,6 +1226,117 @@ async function startServer() {
     res.json(job);
   });
 
+  app.post('/api/optimize-video', async (req, res) => {
+    const authCtx = await verifyBearerUser(req);
+    if (!authCtx) {
+      res.status(401).json({ error: 'Authentication with a verified Google account is required.' });
+      return;
+    }
+
+    const body = req.body as { sourceUrl?: unknown; maxBytes?: unknown };
+    const sourceUrl = typeof body?.sourceUrl === 'string' ? body.sourceUrl.trim() : '';
+    const requestedMax =
+      typeof body?.maxBytes === 'number' && Number.isFinite(body.maxBytes)
+        ? Math.min(23 * 1024 * 1024, Math.max(4 * 1024 * 1024, Math.round(body.maxBytes)))
+        : 18 * 1024 * 1024;
+
+    const sourcePath = await resolveSafeSourcePath(sourceUrl);
+    if (!sourcePath) {
+      res.status(404).json({ error: 'Source video file was not found on the server.' });
+      return;
+    }
+
+    await acquireUpscaleSlot();
+    const outFilename = `opt_${Date.now()}_${crypto.randomBytes(8).toString('hex')}.mp4`;
+    const outPath = path.join(UPLOADS_DIR, outFilename);
+    try {
+      const { stdout } = await execFileAsync('ffprobe', [
+        '-v',
+        'quiet',
+        '-print_format',
+        'json',
+        '-show_format',
+        '-show_streams',
+        sourcePath,
+      ]);
+
+      const parsed = JSON.parse(stdout) as {
+        format?: { duration?: string };
+        streams?: Array<{
+          codec_type?: string;
+          width?: number;
+          height?: number;
+          duration?: string;
+        }>;
+      };
+
+      const videoStream = parsed.streams?.find((s) => s.codec_type === 'video');
+      if (!videoStream || !videoStream.width || !videoStream.height) {
+        res.status(400).json({ error: 'Unable to read video dimensions.' });
+        return;
+      }
+
+      const hasAudio = Boolean(parsed.streams?.some((s) => s.codec_type === 'audio'));
+      const origW = Number(videoStream.width);
+      const origH = Number(videoStream.height);
+      const origMax = Math.max(origW, origH);
+      const durationSec = Math.max(1, Number(parsed.format?.duration || videoStream.duration || 10));
+
+      const maxEdge = durationSec > 45 ? 960 : 1280;
+      const scaleFactor = origMax > maxEdge ? maxEdge / origMax : 1;
+      const targetW = Math.max(2, Math.round((origW * scaleFactor) / 2) * 2);
+      const targetH = Math.max(2, Math.round((origH * scaleFactor) / 2) * 2);
+
+      const audioBitrateKbps = hasAudio ? 96 : 0;
+      const totalBitrateKbps = Math.floor((requestedMax * 8 * 0.88) / durationSec / 1000);
+      const videoBitrateKbps = Math.min(2600, Math.max(320, totalBitrateKbps - audioBitrateKbps));
+
+      await execFileAsync(
+        'ffmpeg',
+        [
+          '-y',
+          '-i',
+          sourcePath,
+          '-vf',
+          `scale=${targetW}:${targetH}:flags=lanczos`,
+          '-c:v',
+          'libx264',
+          '-preset',
+          'veryfast',
+          '-b:v',
+          `${videoBitrateKbps}k`,
+          '-maxrate',
+          `${Math.round(videoBitrateKbps * 1.25)}k`,
+          '-bufsize',
+          `${videoBitrateKbps * 2}k`,
+          '-pix_fmt',
+          'yuv420p',
+          '-movflags',
+          '+faststart',
+          ...(hasAudio ? ['-c:a', 'aac', '-b:a', `${audioBitrateKbps}k`] : ['-an']),
+          outPath,
+        ],
+        { timeout: 180_000 }
+      );
+
+      const stat = await fs.promises.stat(outPath);
+      res.json({
+        url: `/api/uploads/${outFilename}`,
+        width: targetW,
+        height: targetH,
+        durationSeconds: Math.min(3600, Math.round(durationSec)),
+        byteSize: stat.size,
+      });
+    } catch (err) {
+      await fs.promises.unlink(outPath).catch(() => {});
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Unable to optimize wedding video.',
+      });
+    } finally {
+      releaseUpscaleSlot();
+    }
+  });
+
   app.post('/api/caption', async (req, res) => {
     const authCtx = await verifyBearerUser(req);
     if (!authCtx) {
