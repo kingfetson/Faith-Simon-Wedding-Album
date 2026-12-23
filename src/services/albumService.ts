@@ -25,6 +25,7 @@ import {
   type AudioTrackRecord,
   type CommentReactionKey,
   type CommentRecord,
+  type ConfettiIntensity,
   type FocalPosition,
   type HeroMediaType,
   type PhotoRecord,
@@ -285,7 +286,7 @@ export async function normalizePhotoFileForBrowser(file: File, user: User): Prom
     (idToken) => ({
       method: 'POST',
       headers: {
-        'Content-Type': file.type || 'image/heic',
+        'Content-Type': file.type && file.type.startsWith('image/') ? file.type : 'image/heic',
         Authorization: `Bearer ${idToken}`,
       },
       body: file,
@@ -1965,6 +1966,7 @@ export async function updateAlbumSettings(params: {
   existingPasscodeSha256?: string;
   publicReadEnabled?: boolean;
   activeTrackId?: string;
+  confettiIntensity?: ConfettiIntensity;
   seededHighlights: boolean;
 }): Promise<void> {
   const {
@@ -1979,6 +1981,7 @@ export async function updateAlbumSettings(params: {
     existingPasscodeSha256 = '',
     publicReadEnabled = false,
     activeTrackId = '',
+    confettiIntensity = 'vibrant',
     seededHighlights,
   } = params;
 
@@ -1992,6 +1995,11 @@ export async function updateAlbumSettings(params: {
   const cleanActiveTrackId = /^[a-zA-Z0-9_-]{1,128}$/.test(activeTrackId.trim())
     ? activeTrackId.trim()
     : '';
+
+  const cleanConfettiIntensity: ConfettiIntensity =
+    confettiIntensity === 'gentle' || confettiIntensity === 'off'
+      ? confettiIntensity
+      : 'vibrant';
 
   const path = `albums/${ALBUM_ID}`;
   try {
@@ -2007,6 +2015,7 @@ export async function updateAlbumSettings(params: {
         passcodeSha256: nextHash,
         publicReadEnabled: Boolean(publicReadEnabled),
         activeTrackId: cleanActiveTrackId,
+        confettiIntensity: cleanConfettiIntensity,
         seededHighlights,
         updatedAt: serverTimestamp(),
       })
@@ -2036,6 +2045,7 @@ export async function updateAlbumHeroMedia(params: {
     existingPasscodeSha256: album.passcodeSha256,
     publicReadEnabled: Boolean(album.publicReadEnabled),
     activeTrackId: album.activeTrackId || '',
+    confettiIntensity: album.confettiIntensity || 'vibrant',
     seededHighlights: album.seededHighlights,
   });
 }
@@ -2057,6 +2067,7 @@ export async function setAlbumActiveTrack(params: {
     existingPasscodeSha256: album.passcodeSha256,
     publicReadEnabled: Boolean(album.publicReadEnabled),
     activeTrackId: trackId,
+    confettiIntensity: album.confettiIntensity || 'vibrant',
     seededHighlights: album.seededHighlights,
   });
 }
@@ -2543,6 +2554,10 @@ export async function publishOfficialHighlights(adminUser: User): Promise<void> 
       passcodeSha256: String(existingData?.passcodeSha256 || ''),
       publicReadEnabled: Boolean(existingData?.publicReadEnabled || false),
       activeTrackId: String(existingData?.activeTrackId || ''),
+      confettiIntensity:
+        existingData?.confettiIntensity === 'gentle' || existingData?.confettiIntensity === 'off'
+          ? existingData.confettiIntensity
+          : 'vibrant',
       seededHighlights: true,
       updatedAt: serverTimestamp(),
     });

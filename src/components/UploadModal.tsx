@@ -407,6 +407,8 @@ export function UploadModal({
             'image/webp',
             'image/heic',
             'image/heif',
+            'image/x-heic',
+            'image/x-heif',
             'image/heic-sequence',
             'image/heif-sequence',
           ].includes((f.type || '').toLowerCase()) ||
@@ -429,13 +431,50 @@ export function UploadModal({
       for (let idx = 0; idx < sliced.length; idx += 1) {
         let file = sliced[idx];
         if (isHeicImageFile(file)) {
-          if (!user) {
-            heicErrors += 1;
-            continue;
+          let converted = false;
+          if (user) {
+            try {
+              file = await normalizePhotoFileForBrowser(file, user);
+              converted = true;
+            } catch {
+              converted = false;
+            }
           }
-          try {
-            file = await normalizePhotoFileForBrowser(file, user);
-          } catch {
+          if (!converted) {
+            // Safari on iOS/macOS can decode HEIC natively via createImageBitmap/<img>
+            try {
+              const decoded = await decodeImageSource(file);
+              try {
+                const dims = getSourceDimensions(decoded);
+                const maxEdge = 2400;
+                const scale =
+                  Math.max(dims.width, dims.height) > maxEdge
+                    ? maxEdge / Math.max(dims.width, dims.height)
+                    : 1;
+                const canvas = document.createElement('canvas');
+                canvas.width = Math.max(1, Math.round(dims.width * scale));
+                canvas.height = Math.max(1, Math.round(dims.height * scale));
+                const ctx = canvas.getContext('2d');
+                if (!ctx) throw new Error('Canvas unavailable');
+                ctx.drawImage(decoded, 0, 0, canvas.width, canvas.height);
+                const jpegBlob = await new Promise<Blob | null>((resolve) =>
+                  canvas.toBlob(resolve, 'image/jpeg', 0.92)
+                );
+                if (!jpegBlob || jpegBlob.size === 0) throw new Error('Empty JPEG');
+                const baseName = file.name.replace(/\.(heic|heif)$/i, '') || 'photo';
+                file = new File([jpegBlob], `${baseName}.jpg`, {
+                  type: 'image/jpeg',
+                  lastModified: file.lastModified || Date.now(),
+                });
+                converted = true;
+              } finally {
+                closeDecodedSource(decoded);
+              }
+            } catch {
+              converted = false;
+            }
+          }
+          if (!converted) {
             heicErrors += 1;
             continue;
           }
@@ -1251,7 +1290,7 @@ export function UploadModal({
                 multiple
                 accept={
                   uploadMode === 'photo'
-                    ? 'image/jpeg,image/png,image/webp,image/heic,image/heif,.heic,.heif'
+                    ? 'image/jpeg,image/png,image/webp,image/heic,image/heif,.jpg,.jpeg,.png,.webp,.heic,.heif'
                     : 'video/mp4,video/webm,video/quicktime,.mp4,.m4v,.webm,.mov'
                 }
                 onChange={(e) => {

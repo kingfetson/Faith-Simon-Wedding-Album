@@ -56,13 +56,39 @@ function normalizeMimeType(rawMime: string, fallback = 'application/octet-stream
 }
 
 function uint8ArrayToBase64(bytes: Uint8Array): string {
-  const CHUNK = 0x8000;
+  const CHUNK = 0x2000;
   const parts: string[] = [];
   for (let i = 0; i < bytes.length; i += CHUNK) {
     const slice = bytes.subarray(i, Math.min(bytes.length, i + CHUNK));
     parts.push(String.fromCharCode(...slice));
   }
   return btoa(parts.join(''));
+}
+
+async function retryTransientFirestore<T>(fn: () => Promise<T>, maxAttempts = 4): Promise<T> {
+  let lastErr: unknown;
+  for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+    try {
+      return await fn();
+    } catch (err) {
+      lastErr = err;
+      const code =
+        typeof (err as { code?: unknown })?.code === 'string'
+          ? (err as { code: string }).code
+          : '';
+      const msg = err instanceof Error ? err.message : '';
+      const isTransient =
+        /unavailable|deadline-exceeded|aborted|resource-exhausted|internal|network/i.test(
+          `${code} ${msg}`
+        );
+      if (!isTransient || attempt >= maxAttempts - 1) {
+        throw err;
+      }
+      const backoff = Math.min(5000, 500 * 2 ** attempt) + Math.round(Math.random() * 200);
+      await new Promise((resolve) => window.setTimeout(resolve, backoff));
+    }
+  }
+  throw lastErr;
 }
 
 function base64ToUint8Array(base64: string): Uint8Array<ArrayBuffer> {
@@ -128,45 +154,51 @@ export async function saveBlobToFirestoreMedia(params: {
 
   if (bytes.length <= INLINE_THRESHOLD_BYTES) {
     const inlineData = uint8ArrayToBase64(bytes);
-    await setDoc(doc(db, 'mediaBlobs', mediaId), {
-      albumId: ALBUM_ID,
-      uploaderUid: user.uid,
-      mimeType,
-      byteSize: bytes.length,
-      chunkCount: 0,
-      inlineData,
-      createdAt: serverTimestamp(),
-    });
+    await retryTransientFirestore(() =>
+      setDoc(doc(db, 'mediaBlobs', mediaId), {
+        albumId: ALBUM_ID,
+        uploaderUid: user.uid,
+        mimeType,
+        byteSize: bytes.length,
+        chunkCount: 0,
+        inlineData,
+        createdAt: serverTimestamp(),
+      })
+    );
     onProgress?.(100);
   } else {
     const chunkCount = Math.ceil(bytes.length / CHUNK_SIZE_BYTES);
-    await setDoc(doc(db, 'mediaBlobs', mediaId), {
-      albumId: ALBUM_ID,
-      uploaderUid: user.uid,
-      mimeType,
-      byteSize: bytes.length,
-      chunkCount,
-      inlineData: '',
-      createdAt: serverTimestamp(),
-    });
+    await retryTransientFirestore(() =>
+      setDoc(doc(db, 'mediaBlobs', mediaId), {
+        albumId: ALBUM_ID,
+        uploaderUid: user.uid,
+        mimeType,
+        byteSize: bytes.length,
+        chunkCount,
+        inlineData: '',
+        createdAt: serverTimestamp(),
+      })
+    );
 
     const BATCH_SIZE = 4;
     for (let startIdx = 0; startIdx < chunkCount; startIdx += BATCH_SIZE) {
-      const batch = writeBatch(db);
       const endIdx = Math.min(chunkCount, startIdx + BATCH_SIZE);
-      for (let idx = startIdx; idx < endIdx; idx += 1) {
-        const sliceStart = idx * CHUNK_SIZE_BYTES;
-        const sliceEnd = Math.min(bytes.length, sliceStart + CHUNK_SIZE_BYTES);
-        const b64Chunk = uint8ArrayToBase64(bytes.subarray(sliceStart, sliceEnd));
-        batch.set(doc(db, 'mediaBlobs', mediaId, 'chunks', `c_${idx}`), {
-          mediaId,
-          uploaderUid: user.uid,
-          index: idx,
-          data: b64Chunk,
-          createdAt: serverTimestamp(),
-        });
-      }
-      await batch.commit();
+      await retryTransientFirestore(async () => {
+        const batch = writeBatch(db);
+        for (let idx = startIdx; idx < endIdx; idx += 1) {
+          const sliceStart = idx * CHUNK_SIZE_BYTES;
+          const sliceEnd = Math.min(bytes.length, sliceStart + CHUNK_SIZE_BYTES);
+          const b64Chunk = uint8ArrayToBase64(bytes.subarray(sliceStart, sliceEnd));
+          batch.set(doc(db, 'mediaBlobs', mediaId, 'chunks', `c_${idx}`), {
+            mediaId,
+            uploaderUid: user.uid,
+            index: idx,
+            data: b64Chunk,
+            createdAt: serverTimestamp(),
+          });
+        }
+        await batch.commit();
+      });
       onProgress?.(Math.min(100, Math.round((endIdx / chunkCount) * 100)));
     }
   }
@@ -201,7 +233,9 @@ export async function resolveMediaBlob(url: string): Promise<Blob> {
     return cachedBlob;
   }
 
-  const manifestSnap = await getDoc(doc(db, 'mediaBlobs', mediaId));
+  const manifestSnap = await retryTransientFirestore(() =>
+    getDoc(doc(db, 'mediaBlobs', mediaId))
+  );
   if (!manifestSnap.exists()) {
     throw new Error('Media file not found.');
   }
@@ -216,8 +250,8 @@ export async function resolveMediaBlob(url: string): Promise<Blob> {
     const decoded = base64ToUint8Array(inlineData);
     blob = new Blob([decoded], { type: mimeType });
   } else {
-    const chunksSnap = await getDocs(
-      query(collection(db, 'mediaBlobs', mediaId, 'chunks'), orderBy('index', 'asc'))
+    const chunksSnap = await retryTransientFirestore(() =>
+      getDocs(query(collection(db, 'mediaBlobs', mediaId, 'chunks'), orderBy('index', 'asc')))
     );
     const parts: BlobPart[] = [];
     chunksSnap.docs.forEach((docSnap) => {
@@ -226,13 +260,15 @@ export async function resolveMediaBlob(url: string): Promise<Blob> {
         parts.push(base64ToUint8Array(chunkStr));
       }
     });
-    if (parts.length === 0) {
+    if (parts.length === 0 || (chunkCount > 0 && parts.length < chunkCount)) {
       throw new Error('Media chunks could not be loaded.');
     }
     blob = new Blob(parts, { type: mimeType });
   }
 
-  void writeBlobToBrowserCache(mediaId, blob, mimeType);
+  if (blob.size > 0) {
+    void writeBlobToBrowserCache(mediaId, blob, mimeType);
+  }
   return blob;
 }
 

@@ -45,7 +45,7 @@ service cloud.firestore {
         data.keys().hasOnly([
           'title', 'subtitle', 'coverImageUrl', 'heroMediaType', 'heroVideoUrl',
           'heroFocalPosition', 'passcodeEnabled', 'passcodeSha256', 'publicReadEnabled',
-          'activeTrackId', 'seededHighlights', 'updatedAt'
+          'activeTrackId', 'confettiIntensity', 'seededHighlights', 'updatedAt'
         ]) &&
         data.title is string && data.title.size() >= 1 && data.title.size() <= 120 &&
         data.subtitle is string && data.subtitle.size() >= 1 && data.subtitle.size() <= 200 &&
@@ -57,6 +57,7 @@ service cloud.firestore {
         (!('passcodeSha256' in data) || (data.passcodeSha256 is string && data.passcodeSha256.size() <= 64 && data.passcodeSha256.matches('^$|^[a-f0-9]{64}$'))) &&
         (!('publicReadEnabled' in data) || data.publicReadEnabled is bool) &&
         (!('activeTrackId' in data) || (data.activeTrackId is string && data.activeTrackId.size() <= 128 && (data.activeTrackId == '' || isValidId(data.activeTrackId)))) &&
+        (!('confettiIntensity' in data) || (data.confettiIntensity is string && data.confettiIntensity in ['vibrant', 'gentle', 'off'])) &&
         data.seededHighlights is bool &&
         data.updatedAt is timestamp;
     }

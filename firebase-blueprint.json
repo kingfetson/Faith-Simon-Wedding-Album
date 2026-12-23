@@ -63,6 +63,12 @@
           "pattern": "^$|^[a-zA-Z0-9_\\-]+$",
           "description": "Default site soundtrack ID (uploaded MP3 track ID or built-in melody key)."
         },
+        "confettiIntensity": {
+          "type": "string",
+          "enum": ["vibrant", "gentle", "off"],
+          "maxLength": 16,
+          "description": "Intensity level for RomanticConfetti golden heart celebration bursts."
+        },
         "seededHighlights": {
           "type": "boolean",
           "description": "Whether initial official highlights have been published."

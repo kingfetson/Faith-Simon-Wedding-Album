@@ -97,6 +97,7 @@ export type FocalPosition = 'top' | 'center' | 'bottom';
 export type HeroMediaType = 'photo' | 'video' | 'none';
 export type QualityTier = 'standard' | 'hd_upscaled' | 'uhd_4k';
 export type GalleryFrameStyle = 'champagne' | 'passe_partout' | 'polaroid' | 'colorful';
+export type ConfettiIntensity = 'vibrant' | 'gentle' | 'off';
 
 export function getFocalObjectClass(position?: FocalPosition): string {
   if (position === 'center') return 'object-center';
@@ -241,6 +242,7 @@ export interface AlbumRecord {
   passcodeSha256: string;
   publicReadEnabled?: boolean;
   activeTrackId?: string;
+  confettiIntensity?: ConfettiIntensity;
   seededHighlights: boolean;
 }
 

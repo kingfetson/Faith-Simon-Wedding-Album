@@ -517,7 +517,15 @@ async function startServer() {
   app.post(
     '/api/convert/heic',
     express.raw({
-      type: ['image/heic', 'image/heif', 'image/heic-sequence', 'image/heif-sequence', 'application/octet-stream'],
+      type: [
+        'image/heic',
+        'image/heif',
+        'image/heic-sequence',
+        'image/heif-sequence',
+        'image/x-heic',
+        'image/x-heif',
+        'application/octet-stream',
+      ],
       limit: MAX_UPLOAD_BYTES,
     }),
     async (req, res) => {

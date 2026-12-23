@@ -30,6 +30,7 @@ import {
   Pause,
   Play,
   Plus,
+  RefreshCw,
   Repeat,
   RotateCcw,
   Search,
@@ -104,6 +105,7 @@ import {
   STORYBOOK_CHAPTER_ORDER,
   type AlbumRecord,
   type AudioTrackRecord,
+  type ConfettiIntensity,
   type FocalPosition,
   type GalleryFrameStyle,
   type GuestbookWishRecord,
@@ -144,6 +146,7 @@ const DEFAULT_ALBUM: AlbumRecord = {
   passcodeSha256: '',
   publicReadEnabled: false,
   activeTrackId: '',
+  confettiIntensity: 'vibrant',
   seededHighlights: false,
 };
 
@@ -208,13 +211,15 @@ export default function App() {
   const [album, setAlbum] = useState<AlbumRecord>(DEFAULT_ALBUM);
   const [audioTracks, setAudioTracks] = useState<AudioTrackRecord[]>([]);
   const [livePhotos, setLivePhotos] = useState<PhotoRecord[]>([]);
-  const [photoLimit, setPhotoLimit] = useState(100);
+  const [photoLimit, setPhotoLimit] = useState(500);
   const [totalPhotoCount, setTotalPhotoCount] = useState<number | null>(null);
   const [publishingHighlights, setPublishingHighlights] = useState(false);
   const [removalRequests, setRemovalRequests] = useState<RemovalRequestRecord[]>([]);
   const [wishes, setWishes] = useState<GuestbookWishRecord[]>([]);
-  const [wishLimit, setWishLimit] = useState(100);
+  const [wishLimit, setWishLimit] = useState(300);
   const [totalWishCount, setTotalWishCount] = useState<number | null>(null);
+  const [syncNonce, setSyncNonce] = useState(0);
+  const [syncingGallery, setSyncingGallery] = useState(false);
 
   const [activeChapter, setActiveChapter] = useState<WeddingChapter | 'all'>('all');
   const [activeEffectFilter, setActiveEffectFilter] = useState<'all' | PhotoFilterId>('all');
@@ -411,6 +416,10 @@ export default function App() {
         const nextPasscodeSha = String(d.passcodeSha256 || '');
         const nextPublicReadEnabled = Boolean(d.publicReadEnabled);
         const nextActiveTrackId = String(d.activeTrackId || '');
+        const nextConfettiIntensity: ConfettiIntensity =
+          d.confettiIntensity === 'gentle' || d.confettiIntensity === 'off'
+            ? d.confettiIntensity
+            : 'vibrant';
         const nextSeeded = Boolean(d.seededHighlights);
 
         setAlbum({
@@ -425,6 +434,7 @@ export default function App() {
           passcodeSha256: nextPasscodeSha,
           publicReadEnabled: nextPublicReadEnabled,
           activeTrackId: nextActiveTrackId,
+          confettiIntensity: nextConfettiIntensity,
           seededHighlights: nextSeeded,
         });
 
@@ -446,6 +456,7 @@ export default function App() {
             existingPasscodeSha256: nextPasscodeSha,
             publicReadEnabled: nextPublicReadEnabled,
             activeTrackId: nextActiveTrackId,
+            confettiIntensity: nextConfettiIntensity,
             seededHighlights: nextSeeded,
           }).catch(() => {
             migratedLegacyTitleRef.current = false;
@@ -462,7 +473,7 @@ export default function App() {
       }
     );
     return unsubscribe;
-  }, [authReady, user, isAdmin]);
+  }, [authReady, user, isAdmin, syncNonce]);
 
   const canReadAlbumData = Boolean(authReady && (user || album.publicReadEnabled));
 
@@ -506,7 +517,7 @@ export default function App() {
       }
     );
     return unsubscribe;
-  }, [canReadAlbumData, user]);
+  }, [canReadAlbumData, user, syncNonce]);
 
   useEffect(() => {
     ambientAudio.setCustomTracks(
@@ -589,8 +600,10 @@ export default function App() {
         });
         items.sort((a, b) => b.createdAtMs - a.createdAtMs);
         setLivePhotos(items);
+        setSyncingGallery(false);
       },
       (error) => {
+        setSyncingGallery(false);
         const code = (error as { code?: string } | null)?.code;
         if (!user && code === 'permission-denied') {
           setLivePhotos([]);
@@ -601,7 +614,7 @@ export default function App() {
     );
 
     return unsubscribe;
-  }, [canReadAlbumData, user, photoLimit]);
+  }, [canReadAlbumData, user, photoLimit, syncNonce]);
 
   // Real-time written guestbook wishes subscription (expandable via Load More past 100 items)
   useEffect(() => {
@@ -646,7 +659,7 @@ export default function App() {
     );
 
     return unsubscribe;
-  }, [canReadAlbumData, user, wishLimit]);
+  }, [canReadAlbumData, user, wishLimit, syncNonce]);
 
   // Fetch exact collection totals for Load More pagination
   useEffect(() => {
@@ -1810,8 +1823,65 @@ export default function App() {
                 <Plus className="w-3.5 h-3.5 text-[#1B4332] dark:text-[#74C69D]" aria-hidden="true" />
                 {user ? 'Add Photos' : signingIn ? 'Signing In...' : 'Sign In to Add'}
               </button>
+
+              {canReadAlbumData && (
+                <button
+                  type="button"
+                  disabled={syncingGallery}
+                  onClick={() => {
+                    setSyncingGallery(true);
+                    setSyncNonce((n) => n + 1);
+                  }}
+                  aria-label="Sync latest uploads from all devices"
+                  className="h-9 px-3 text-xs font-medium rounded-lg bg-white dark:bg-[#141416] border border-[#E7E5E0] dark:border-[#27272A] text-[#52525B] dark:text-[#A1A1AA] hover:text-[#18181B] dark:hover:text-[#F4F4F5] hover:border-[#1B4332] dark:hover:border-[#74C69D] disabled:opacity-60 transition-colors inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
+                >
+                  <RefreshCw
+                    className={`w-3.5 h-3.5 text-[#1B4332] dark:text-[#74C69D] ${syncingGallery ? 'animate-spin' : ''}`}
+                    aria-hidden="true"
+                  />
+                  {syncingGallery ? 'Syncing...' : 'Sync'}
+                </button>
+              )}
             </div>
           </div>
+
+          {authReady && !user && !album.publicReadEnabled && (
+            <div className="mb-6 bg-[#FAF8F3] dark:bg-[#141416] border border-[#C9A96E]/60 dark:border-[#9E7B3B]/50 rounded-xl px-4 py-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div className="flex items-start gap-2.5">
+                <Lock
+                  className="w-4 h-4 text-[#9E7B3B] dark:text-[#D4B475] shrink-0 mt-0.5"
+                  aria-hidden="true"
+                />
+                <p className="text-xs text-[#27272A] dark:text-[#D4D4D8] leading-relaxed">
+                  Showing the 5 editorial highlights only. Photos and videos uploaded from your phone or other guests remain private until you sign in with Google (or a host enables{' '}
+                  <span className="font-medium">Public Guest Browse Mode</span> in Host Console).
+                </p>
+              </div>
+              <button
+                type="button"
+                disabled={signingIn}
+                onClick={() => void handleSignIn()}
+                className="h-9 px-4 text-xs font-medium rounded-lg bg-[#1B4332] dark:bg-[#2D6A4F] text-white hover:bg-[#143326] dark:hover:bg-[#245740] disabled:opacity-60 transition-colors whitespace-nowrap shrink-0"
+              >
+                {signingIn ? 'Opening Google Sign-In...' : 'Sign In to See Live Uploads'}
+              </button>
+            </div>
+          )}
+
+          {canReadAlbumData && totalPhotoCount !== null && livePhotos.length < totalPhotoCount && (
+            <div className="mb-6 bg-white dark:bg-[#141416] border border-[#E7E5E0] dark:border-[#27272A] rounded-xl px-4 py-3 flex flex-wrap items-center justify-between gap-3">
+              <p className="text-xs text-[#52525B] dark:text-[#A1A1AA] tabular-nums">
+                Loaded {livePhotos.length} of {totalPhotoCount} shared moments. Load the rest to ensure the newest uploads from other devices are shown.
+              </p>
+              <button
+                type="button"
+                onClick={() => setPhotoLimit(Math.max(photoLimit + 500, totalPhotoCount))}
+                className="h-8 px-3.5 text-xs font-medium rounded-lg bg-[#1B4332] dark:bg-[#2D6A4F] text-white hover:bg-[#143326] dark:hover:bg-[#245740] transition-colors whitespace-nowrap shrink-0"
+              >
+                Load All {totalPhotoCount} Moments
+              </button>
+            </div>
+          )}
 
           {/* Quick-Filter Bar for Photo Effects */}
           <div className="mb-6 bg-white/90 dark:bg-[#141416] border border-[#E7E5E0] dark:border-[#27272A] rounded-xl px-3.5 py-2.5 flex flex-col lg:flex-row lg:items-center justify-between gap-3">
@@ -2270,7 +2340,7 @@ export default function App() {
             <div className="mt-10 flex flex-col items-center gap-2">
               <button
                 type="button"
-                onClick={() => setPhotoLimit((prev) => prev + 100)}
+                onClick={() => setPhotoLimit((prev) => prev + 500)}
                 className="px-6 py-2.5 text-xs font-medium rounded-lg bg-white dark:bg-[#141416] border border-[#E7E5E0] dark:border-[#27272A] text-[#18181B] dark:text-[#F4F4F5] hover:border-[#1B4332] dark:hover:border-[#74C69D] transition-colors shadow-xs tabular-nums"
               >
                 {totalPhotoCount !== null && totalPhotoCount > livePhotos.length
@@ -2706,7 +2776,7 @@ export default function App() {
                     <div className="pt-2 flex justify-center">
                       <button
                         type="button"
-                        onClick={() => setWishLimit((prev) => prev + 100)}
+                        onClick={() => setWishLimit((prev) => prev + 300)}
                         className="px-5 py-2 text-xs font-medium rounded-lg bg-white dark:bg-[#141416] border border-[#E7E5E0] dark:border-[#27272A] text-[#18181B] dark:text-[#F4F4F5] hover:border-[#1B4332] dark:hover:border-[#74C69D] transition-colors tabular-nums"
                       >
                         {totalWishCount !== null && totalWishCount > wishes.length
@@ -2846,6 +2916,12 @@ export default function App() {
         onUnlockPasscode={handleUnlockPasscode}
         onClose={() => setShowUploadModal(false)}
         onUploaded={(newId) => {
+          setActiveChapter('all');
+          setActiveEffectFilter('all');
+          setPreviewEffectOnGallery(false);
+          setShowFavoritesOnly(false);
+          setPhotoSearchQuery('');
+          setVideoSearchQuery('');
           setSelectedPhotoId(newId);
           triggerCelebration('photo', `Moment shared to ${album.title}’s wedding album!`);
         }}
@@ -2920,7 +2996,10 @@ export default function App() {
       />
 
       <OfflineIndicator />
-      <RomanticConfetti burst={celebrationBurst} />
+      <RomanticConfetti
+        burst={celebrationBurst}
+        intensity={album.confettiIntensity || 'vibrant'}
+      />
     </div>
   );
 }

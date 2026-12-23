@@ -23,6 +23,7 @@ import {
   QrCode,
   Settings,
   ShieldCheck,
+  Sparkles,
   Trash2,
   Upload,
   UserPlus,
@@ -60,6 +61,7 @@ import {
   type AlbumRecord,
   type AudioTrackRecord,
   type CohostInviteRecord,
+  type ConfettiIntensity,
   type FocalPosition,
   type HeroMediaType,
   type PhotoRecord,
@@ -132,6 +134,9 @@ export function HostConsoleModal({
   const [passcodePlaintext, setPasscodePlaintext] = useState('');
   const [serverPasscodeConfigured, setServerPasscodeConfigured] = useState(false);
   const [publicReadEnabled, setPublicReadEnabled] = useState(Boolean(album.publicReadEnabled));
+  const [confettiIntensity, setConfettiIntensity] = useState<ConfettiIntensity>(
+    album.confettiIntensity || 'vibrant'
+  );
   const [savingSettings, setSavingSettings] = useState(false);
   const [settingsSaved, setSettingsSaved] = useState(false);
   const [uploadingHeroKind, setUploadingHeroKind] = useState<'photo' | 'video' | null>(null);
@@ -165,6 +170,7 @@ export function HostConsoleModal({
     setPasscodeEnabled(album.passcodeEnabled);
     setPasscodePlaintext('');
     setPublicReadEnabled(Boolean(album.publicReadEnabled));
+    setConfettiIntensity(album.confettiIntensity || 'vibrant');
     setSettingsSaved(false);
     setInviteSuccess('');
     setError('');
@@ -408,6 +414,7 @@ export function HostConsoleModal({
         existingPasscodeSha256: album.passcodeSha256,
         publicReadEnabled,
         activeTrackId: album.activeTrackId || '',
+        confettiIntensity,
         seededHighlights: album.seededHighlights,
       });
       setPasscodePlaintext('');
@@ -459,6 +466,7 @@ export function HostConsoleModal({
         existingPasscodeSha256: album.passcodeSha256,
         publicReadEnabled,
         activeTrackId: album.activeTrackId || '',
+        confettiIntensity,
         seededHighlights: album.seededHighlights,
       });
       setSettingsSaved(true);
@@ -500,6 +508,7 @@ export function HostConsoleModal({
         existingPasscodeSha256: album.passcodeSha256,
         publicReadEnabled,
         activeTrackId: album.activeTrackId || '',
+        confettiIntensity,
         seededHighlights: album.seededHighlights,
       });
       setSettingsSaved(true);
@@ -1559,6 +1568,54 @@ export function HostConsoleModal({
                   >
                     {publicReadEnabled ? 'Public Read On' : 'Sign-In Required'}
                   </button>
+                </div>
+
+                <div className="pt-3 border-t border-[#E7E5E0] dark:border-[#27272A] flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                  <div className="flex items-start gap-2.5">
+                    <Sparkles
+                      className="w-4 h-4 text-[#1B4332] dark:text-[#74C69D] mt-0.5 shrink-0"
+                      aria-hidden="true"
+                    />
+                    <div>
+                      <p className="text-sm font-medium text-[#18181B] dark:text-[#F4F4F5]">
+                        Celebration Heart Bursts
+                      </p>
+                      <p className="text-xs text-[#52525B] dark:text-[#A1A1AA]">
+                        Adjust or disable golden heart confetti bursts for a calmer guest browsing experience
+                      </p>
+                    </div>
+                  </div>
+                  <div
+                    role="radiogroup"
+                    aria-label="Celebration heart burst intensity"
+                    className="inline-flex items-center gap-1 rounded-lg bg-white dark:bg-[#141416] border border-[#E7E5E0] dark:border-[#27272A] p-1 self-start sm:self-auto shrink-0"
+                  >
+                    {(
+                      [
+                        { id: 'off', label: 'Off' },
+                        { id: 'gentle', label: 'Gentle' },
+                        { id: 'vibrant', label: 'Vibrant' },
+                      ] as const
+                    ).map((option) => {
+                      const active = confettiIntensity === option.id;
+                      return (
+                        <button
+                          key={option.id}
+                          type="button"
+                          role="radio"
+                          aria-checked={active}
+                          onClick={() => setConfettiIntensity(option.id)}
+                          className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
+                            active
+                              ? 'bg-[#1B4332] dark:bg-[#2D6A4F] text-white'
+                              : 'text-[#52525B] dark:text-[#A1A1AA] hover:text-[#18181B] dark:hover:text-[#F4F4F5]'
+                          }`}
+                        >
+                          {option.label}
+                        </button>
+                      );
+                    })}
+                  </div>
                 </div>
               </div>
 

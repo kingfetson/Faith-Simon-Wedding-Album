@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { Heart, Sparkles } from 'lucide-react';
+import type { ConfettiIntensity } from '../types/album';
 
 export interface CelebrationBurst {
   id: number;
@@ -10,6 +11,7 @@ export interface CelebrationBurst {
 
 interface RomanticConfettiProps {
   burst: CelebrationBurst | null;
+  intensity?: ConfettiIntensity;
 }
 
 type ParticleShape = 'heart' | 'spark' | 'petal' | 'ribbon' | 'leaf';
@@ -94,7 +96,10 @@ function drawFourPointSpark(ctx: CanvasRenderingContext2D, size: number) {
   ctx.closePath();
 }
 
-export function RomanticConfetti({ burst }: RomanticConfettiProps) {
+export function RomanticConfetti({
+  burst,
+  intensity = 'vibrant',
+}: RomanticConfettiProps) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const [banner, setBanner] = useState<{
     id: number;
@@ -104,11 +109,25 @@ export function RomanticConfetti({ burst }: RomanticConfettiProps) {
   const [animating, setAnimating] = useState(false);
 
   useEffect(() => {
-    if (!burst) return;
+    if (!burst || intensity === 'off') {
+      setBanner(null);
+      setAnimating(false);
+      return;
+    }
 
+    const isGentle = intensity === 'gentle';
     const isGoldenHeartBurst = burst.kind === 'favorite' || burst.kind === 'wish';
-    const durationMs =
-      burst.kind === 'wish' ? 3800 : burst.kind === 'favorite' ? 2900 : 3400;
+    const durationMs = isGentle
+      ? burst.kind === 'wish'
+        ? 2800
+        : burst.kind === 'favorite'
+          ? 2200
+          : 2500
+      : burst.kind === 'wish'
+        ? 3800
+        : burst.kind === 'favorite'
+          ? 2900
+          : 3400;
 
     setBanner({ id: burst.id, kind: burst.kind, message: burst.message });
     const bannerTimer = window.setTimeout(() => {
@@ -160,9 +179,12 @@ export function RomanticConfetti({ burst }: RomanticConfettiProps) {
             ? height * 0.42
             : height * 0.36;
 
-      // 1. Vibrant radial golden heart fountain from interaction point / focal point
-      const radialCount =
-        burst.kind === 'wish'
+      // 1. Golden heart fountain from interaction point / focal point
+      const radialCount = isGentle
+        ? width < 640
+          ? 8
+          : 12
+        : burst.kind === 'wish'
           ? width < 640
             ? 34
             : 48
@@ -174,41 +196,49 @@ export function RomanticConfetti({ burst }: RomanticConfettiProps) {
         const swatch = GOLDEN_HEART_PALETTE[i % GOLDEN_HEART_PALETTE.length];
         const angle =
           -Math.PI / 2 +
-          ((i / radialCount) - 0.5) * Math.PI * 1.45 +
+          ((i / radialCount) - 0.5) * Math.PI * (isGentle ? 1.15 : 1.45) +
           (Math.random() - 0.5) * 0.35;
-        const speed = 3.2 + Math.random() * 6.4;
+        const speed = isGentle
+          ? 1.8 + Math.random() * 2.8
+          : 3.2 + Math.random() * 6.4;
 
         particles.push({
           x: originX + (Math.random() - 0.5) * 24,
           y: originY + (Math.random() - 0.5) * 20,
           vx: Math.cos(angle) * speed,
-          vy: Math.sin(angle) * speed - 1.4,
-          gravity: 0.14 + Math.random() * 0.05,
+          vy: Math.sin(angle) * speed - (isGentle ? 0.6 : 1.4),
+          gravity: isGentle ? 0.085 + Math.random() * 0.03 : 0.14 + Math.random() * 0.05,
           drag: 0.982,
-          maxVy: 5.0,
-          size:
-            swatch.shape === 'spark'
+          maxVy: isGentle ? 2.8 : 5.0,
+          size: isGentle
+            ? swatch.shape === 'spark'
+              ? 4 + Math.random() * 3.5
+              : 5.5 + Math.random() * 4.5
+            : swatch.shape === 'spark'
               ? 5 + Math.random() * 5
               : 7 + Math.random() * 7.5,
           rotation: (Math.random() - 0.5) * 0.5,
-          rotationSpeed: (Math.random() - 0.5) * 0.05,
+          rotationSpeed: (Math.random() - 0.5) * (isGentle ? 0.03 : 0.05),
           tilt: Math.random() * Math.PI * 2,
-          tiltSpeed: 0.045 + Math.random() * 0.055,
+          tiltSpeed: (isGentle ? 0.025 : 0.045) + Math.random() * (isGentle ? 0.03 : 0.055),
           swayPhase: Math.random() * Math.PI * 2,
           swaySpeed: 0.04 + Math.random() * 0.03,
-          swayAmplitude: 0.65,
+          swayAmplitude: isGentle ? 0.45 : 0.65,
           color: swatch.base,
           shimmerColor: swatch.shimmer,
           glowColor: swatch.glow,
           shape: swatch.shape,
-          alpha: 0.98,
-          delayMs: (i % 4) * 35,
+          alpha: isGentle ? 0.8 : 0.98,
+          delayMs: (i % 4) * (isGentle ? 45 : 35),
         });
       }
 
       // 2. Cascading multi-wave golden heart canopy shower
-      const cascadeCount =
-        burst.kind === 'wish'
+      const cascadeCount = isGentle
+        ? width < 640
+          ? 14
+          : 20
+        : burst.kind === 'wish'
           ? width < 640
             ? 56
             : 84
@@ -228,39 +258,42 @@ export function RomanticConfetti({ burst }: RomanticConfettiProps) {
             : lane === 1
               ? width * (0.34 + Math.random() * 0.32)
               : width * (0.64 + Math.random() * 0.28);
-        const waveDelay = (i % 4) * 140 + Math.random() * 140;
+        const waveDelay = (i % 4) * (isGentle ? 170 : 140) + Math.random() * 140;
 
         particles.push({
           x: startX,
           y: -18 - Math.random() * 90,
-          vx: (Math.random() - 0.5) * 2.6,
-          vy: 1.8 + Math.random() * 2.6,
-          gravity: 0.042 + Math.random() * 0.025,
+          vx: (Math.random() - 0.5) * (isGentle ? 1.4 : 2.6),
+          vy: (isGentle ? 1.0 : 1.8) + Math.random() * (isGentle ? 1.4 : 2.6),
+          gravity: (isGentle ? 0.022 : 0.042) + Math.random() * (isGentle ? 0.014 : 0.025),
           drag: 0.99,
-          maxVy: 4.8,
-          size:
-            swatch.shape === 'heart'
+          maxVy: isGentle ? 2.7 : 4.8,
+          size: isGentle
+            ? swatch.shape === 'heart'
+              ? 5.5 + Math.random() * 4.5
+              : 4 + Math.random() * 3.5
+            : swatch.shape === 'heart'
               ? 6.5 + Math.random() * 7
               : swatch.shape === 'spark'
                 ? 4.5 + Math.random() * 4.5
                 : 6 + Math.random() * 5,
           rotation: (Math.random() - 0.5) * 0.6,
-          rotationSpeed: (Math.random() - 0.5) * 0.045,
+          rotationSpeed: (Math.random() - 0.5) * (isGentle ? 0.025 : 0.045),
           tilt: Math.random() * Math.PI * 2,
-          tiltSpeed: 0.035 + Math.random() * 0.055,
+          tiltSpeed: (isGentle ? 0.02 : 0.035) + Math.random() * (isGentle ? 0.03 : 0.055),
           swayPhase: Math.random() * Math.PI * 2,
           swaySpeed: 0.03 + Math.random() * 0.035,
-          swayAmplitude: 1.05,
+          swayAmplitude: isGentle ? 0.7 : 1.05,
           color: swatch.base,
           shimmerColor: swatch.shimmer,
           glowColor: swatch.glow,
           shape: swatch.shape,
-          alpha: 0.96,
+          alpha: isGentle ? 0.78 : 0.96,
           delayMs: waveDelay,
         });
       }
     } else {
-      const count = width < 640 ? 64 : 96;
+      const count = isGentle ? (width < 640 ? 20 : 30) : width < 640 ? 64 : 96;
       for (let i = 0; i < count; i += 1) {
         const swatch = ROMANTIC_COLORS[i % ROMANTIC_COLORS.length];
         const originZone = i % 3;
@@ -275,24 +308,24 @@ export function RomanticConfetti({ burst }: RomanticConfettiProps) {
         particles.push({
           x: startX,
           y: startY,
-          vx: (Math.random() - 0.5) * 4.2,
-          vy: 1.6 + Math.random() * 2.8,
-          gravity: 0.032,
+          vx: (Math.random() - 0.5) * (isGentle ? 2.2 : 4.2),
+          vy: (isGentle ? 1.0 : 1.6) + Math.random() * (isGentle ? 1.5 : 2.8),
+          gravity: isGentle ? 0.018 : 0.032,
           drag: 0.985,
-          maxVy: 4.2,
+          maxVy: isGentle ? 2.6 : 4.2,
           size: swatch.shape === 'petal' ? 7 + Math.random() * 6 : 6 + Math.random() * 5,
           rotation: Math.random() * Math.PI * 2,
-          rotationSpeed: (Math.random() - 0.5) * 0.08,
+          rotationSpeed: (Math.random() - 0.5) * (isGentle ? 0.04 : 0.08),
           tilt: Math.random() * Math.PI * 2,
-          tiltSpeed: 0.04 + Math.random() * 0.06,
+          tiltSpeed: (isGentle ? 0.025 : 0.04) + Math.random() * (isGentle ? 0.035 : 0.06),
           swayPhase: Math.random() * Math.PI * 2,
           swaySpeed: 0.03 + Math.random() * 0.03,
-          swayAmplitude: 0.85,
+          swayAmplitude: isGentle ? 0.6 : 0.85,
           color: swatch.base,
           shimmerColor: swatch.shimmer,
           glowColor: swatch.glow,
           shape: swatch.shape,
-          alpha: 0.94,
+          alpha: isGentle ? 0.78 : 0.94,
           delayMs: 0,
         });
       }
@@ -419,9 +452,9 @@ export function RomanticConfetti({ burst }: RomanticConfettiProps) {
       window.clearTimeout(bannerTimer);
       setAnimating(false);
     };
-  }, [burst]);
+  }, [burst, intensity]);
 
-  if (!animating && !banner) return null;
+  if (intensity === 'off' || (!animating && !banner)) return null;
 
   const isHeartBanner = banner?.kind === 'favorite' || banner?.kind === 'wish';
 
